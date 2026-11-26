@@ -7,8 +7,9 @@ import Collectibles from './components/game/Collectibles';
 import MegaRamps from './components/game/MegaRamps';
 import { STATIC_MEGA_RAMPS } from './utils/stuntConfig';
 import TrafficVehicles from './components/game/TrafficVehicles';
-import { EnvironmentDecorations, Track, FinishLine, Obstacles, Atmosphere } from './components/game/Environment';
-import { RaceHUD } from './components/ui/RaceHUD';
+import { GameHUD } from './utils/hud.jsx';
+import { RadialSpeedShader } from './utils/effects.jsx';
+import { GameWorld } from './utils/world.jsx';
 import SpeedLines from './components/ui/SpeedLines';
 import MainMenu from './components/ui/MainMenu';
 import { trackCurve } from './utils/trackPath';
@@ -96,6 +97,8 @@ export default function App() {
   const [comboMultiplier, setComboMultiplier] = useState(1);
   const [isAirborne, setIsAirborne] = useState(false);
   const [isNitro, setIsNitro] = useState(false);
+  const [telemetry, setTelemetry] = useState({});
+  const [showDebug, setShowDebug] = useState(false);
   const [finalStuntStats, setFinalStuntStats] = useState({
     topSpeedKmh: 0,
     airtimeTotal: 0,
@@ -198,7 +201,10 @@ export default function App() {
   useEffect(() => {
     const down = (e) => {
       if (e.key === 'c' || e.key === 'C') {
-        setCameraMode((prev) => (prev + 1) % 3);
+        setCameraMode((prev) => (prev + 1) % 4);
+      }
+      if (e.key === '`' || e.key === '~' || e.key === 'F1') {
+        setShowDebug((prev) => !prev);
       }
       if (gameState !== 'PLAYING') return;
 
@@ -305,9 +311,9 @@ export default function App() {
           />
         )}
 
-        {/* IN-GAME RACE HUD (Circuit minimap, sector alerts, tachometer, stunt combo feed) */}
+        {/* IN-GAME RACE HUD (Tachometer, minimap, combo, stopwatch, lil-gui) */}
         {(gameState === 'PLAYING' || gameState === 'PAUSED') && (
-          <RaceHUD
+          <GameHUD
             progress={progress}
             speedKmh={speedKmh}
             score={score}
@@ -322,17 +328,15 @@ export default function App() {
             setShowTouchControls={setShowTouchControls}
             currentStunt={currentStunt}
             comboMultiplier={comboMultiplier}
+            telemetry={telemetry}
+            showDebug={showDebug}
           />
         )}
 
         {/* 3D Canvas */}
         <Canvas shadows={{ type: THREE.PCFShadowMap }} dpr={[1, 1.75]} camera={{ fov: 56, near: 0.1, far: 4500 }}>
-          <Atmosphere followRef={bikeRef} shadowSize={shadowSize} />
+          <GameWorld followRef={bikeRef} shadowSize={shadowSize} obstacles={obstacles} />
 
-          <Track />
-          <EnvironmentDecorations />
-          <FinishLine />
-          <Obstacles obstacles={obstacles} />
           <NitroPads pads={nitroPads} />
           <Collectibles items={collectibles} />
           <MegaRamps ramps={megaRamps} />
@@ -359,6 +363,7 @@ export default function App() {
             stuntStatsRef={stuntStatsRef}
             setIsAirborneState={setIsAirborne}
             setIsNitroState={setIsNitro}
+            onTelemetryUpdate={setTelemetry}
           />
         </Canvas>
 
