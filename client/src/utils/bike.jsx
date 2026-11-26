@@ -13,9 +13,9 @@ import BikeVFX from '../components/game/BikeVFX';
 import { FrictionSparks } from './effects.jsx';
 
 /**
- * Modular Motorcycle Entity (bike.js)
- * Wraps physics engine, wheel rotation, steering fork kinematics,
- * brake lights, exhaust VFX, rider IK animation, and state machine.
+ * Modular Motorcycle Entity (bike.jsx)
+ * Unifies Cannon-es physics forward velocity, spline progression,
+ * arcade lateral lane steering, rider animation, and camera tracking.
  */
 export function BikeEntity({
   selectedBike,
@@ -50,8 +50,6 @@ export function BikeEntity({
   const lateralOffset = useRef(0);
   const lateralVelocity = useRef(0);
   const currentLean = useRef(0);
-  const currentPitch = useRef(0);
-  const crashWobble = useRef(0);
   const nitroTimer = useRef(0);
   const verticalOffset = useRef(0);
   const verticalVelocity = useRef(0);
@@ -64,7 +62,6 @@ export function BikeEntity({
   const hitNitros = useRef(new Set());
   const hitRamps = useRef(new Set());
   const collectedCoins = useRef(new Set());
-  const collectedRings = useRef(new Set());
 
   // GLTF Bajaj Model
   const { scene } = useGLTF('/bike.glb');
@@ -100,17 +97,19 @@ export function BikeEntity({
     if (!bikeGroup.current) return;
 
     // MENU ORBIT STATE
-    if (gameState === 'MENU') {
+    if (gameState === 'MENU' || gameState === 'COUNTDOWN') {
       const startPt = trackCurve.getPointAt(0);
-      const angle = state.clock.elapsedTime * 0.4;
-      state.camera.position.set(
-        startPt.x + Math.sin(angle) * 6.8,
-        startPt.y + 2.0 + Math.sin(angle * 0.6) * 0.2,
-        startPt.z + Math.cos(angle) * 6.8
-      );
-      state.camera.lookAt(startPt.x, startPt.y + 1.2, startPt.z);
-      state.camera.fov = 48;
-      state.camera.updateProjectionMatrix();
+      if (gameState === 'MENU') {
+        const angle = state.clock.elapsedTime * 0.4;
+        state.camera.position.set(
+          startPt.x + Math.sin(angle) * 6.8,
+          startPt.y + 2.0 + Math.sin(angle * 0.6) * 0.2,
+          startPt.z + Math.cos(angle) * 6.8
+        );
+        state.camera.lookAt(startPt.x, startPt.y + 1.2, startPt.z);
+        state.camera.fov = 48;
+        state.camera.updateProjectionMatrix();
+      }
 
       bikeGroup.current.position.set(startPt.x, startPt.y + 0.02, startPt.z);
       const tg = trackCurve.getTangentAt(0);
@@ -120,6 +119,7 @@ export function BikeEntity({
         new THREE.Vector3(0, 1, 0)
       );
       bikeGroup.current.quaternion.setFromRotationMatrix(startRotMatrix);
+      physics.reset(startPt, bikeGroup.current.quaternion);
       audioSystem.updateEngine(1200, 1, 0, false, false);
       return;
     }
@@ -137,18 +137,16 @@ export function BikeEntity({
     // Speed & Acceleration Limits
     const baseTopSpeed = selectedBike.topSpeed || 48;
     const maxSpeed = isNitro ? (selectedBike.nitroTopSpeed || 72) : baseTopSpeed;
-    const baseAccel = isNitro ? 32 : (selectedBike.accel || 12);
 
-    // Physics step
+    // Run physics simulation step
     physics.step(delta, inputState, {
       getRoadSurfaceHeight: () => 0.02,
     });
 
-    // Speed Ratio calculation
-    const currentSpeed = physics.speed;
+    const currentSpeed = physics.forwardVelocity;
     const speedRatio = Math.min(1.0, currentSpeed / maxSpeed);
 
-    // Send Telemetry for HUD / RPM gauge
+    // Send Telemetry for HUD / RPM gauge & Debug
     if (onTelemetryUpdate) {
       onTelemetryUpdate({
         speedKmh: physics.speedKmh,
@@ -156,6 +154,14 @@ export function BikeEntity({
         rpm: physics.rpm,
         maxRpm: physics.maxRpm,
         lean: physics.lean,
+        throttle: inputState.gas ? 1 : 0,
+        brake: inputState.brake ? 1 : 0,
+        steer: (inputState.right ? 1 : 0) - (inputState.left ? 1 : 0),
+        driveForce: Math.round(physics.lastDriveForce),
+        dragForce: Math.round(physics.lastDragForce),
+        torque: Math.round(physics.lastTorque),
+        wheelContact: physics.frontSuspension.contact,
+        suspensionLength: physics.frontSuspension.length.toFixed(2),
         isNitro,
       });
     }
@@ -258,7 +264,7 @@ export function BikeEntity({
             pointOnCurve.y + 0.02,
             pointOnCurve.z + rightVector.z * lateralOffset.current
           );
-          if (currentBikePos.distanceTo(rampPos) < 3.4 && currentSpeed > 12) {
+          if (currentBikePos.distanceTo(rampPos) < 3.4 && currentSpeed > 10) {
             hitRamps.current.add(idx);
             isAirborne.current = true;
             if (setIsAirborneState) setIsAirborneState(true);

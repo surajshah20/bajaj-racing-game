@@ -1143,7 +1143,7 @@ function RoadsideTreesAndHedges({ count = 90 }) {
           rotY: rotY + (rnd() - 0.5) * 0.4,
           color,
           scale,
-          type: rnd() > 0.4 ? 'deciduous' : 'bushy',
+          type: rnd() > 0.65 ? 'pine' : (rnd() > 0.35 ? 'oak' : 'birch'),
         });
       });
     }
@@ -1159,19 +1159,39 @@ function RoadsideTreesAndHedges({ count = 90 }) {
             <cylinderGeometry args={[0.22, 0.35, 4.0, 8]} />
             <meshStandardMaterial color="#4a3b2c" roughness={0.9} />
           </mesh>
-          {/* Layered Foliage Canopy */}
-          <mesh position={[0, 4.5, 0]} castShadow receiveShadow>
-            <sphereGeometry args={[2.2, 12, 10]} />
-            <meshStandardMaterial color={item.color} roughness={0.8} />
-          </mesh>
-          <mesh position={[0, 6.0, 0]} castShadow receiveShadow>
-            <sphereGeometry args={[1.7, 10, 8]} />
-            <meshStandardMaterial color={item.color} roughness={0.8} />
-          </mesh>
-          <mesh position={[0, 7.2, 0]} castShadow receiveShadow>
-            <sphereGeometry args={[1.1, 8, 8]} />
-            <meshStandardMaterial color={item.color} roughness={0.8} />
-          </mesh>
+          {/* Realistic Natural Canopy (Varied Pine, Birch, Oak shapes - no uniform lollipops) */}
+          {item.type === 'pine' ? (
+            <group position={[0, 3.8, 0]}>
+              <mesh position={[0, 0, 0]} castShadow receiveShadow>
+                <coneGeometry args={[2.4, 3.5, 7]} />
+                <meshStandardMaterial color={item.color} roughness={0.85} />
+              </mesh>
+              <mesh position={[0, 2.0, 0]} castShadow receiveShadow>
+                <coneGeometry args={[1.9, 3.0, 7]} />
+                <meshStandardMaterial color={item.color} roughness={0.85} />
+              </mesh>
+              <mesh position={[0, 3.8, 0]} castShadow receiveShadow>
+                <coneGeometry args={[1.3, 2.4, 6]} />
+                <meshStandardMaterial color={item.color} roughness={0.85} />
+              </mesh>
+            </group>
+          ) : (
+            <group position={[0, 4.2, 0]}>
+              {/* Organic broadleaf tree clusters */}
+              <mesh position={[0, 0, 0]} scale={[1.1, 0.9, 1.2]} castShadow receiveShadow>
+                <dodecahedronGeometry args={[2.2, 1]} />
+                <meshStandardMaterial color={item.color} roughness={0.82} />
+              </mesh>
+              <mesh position={[0.6, 1.6, -0.4]} scale={[0.9, 0.85, 0.9]} castShadow receiveShadow>
+                <dodecahedronGeometry args={[1.7, 1]} />
+                <meshStandardMaterial color={item.color} roughness={0.82} />
+              </mesh>
+              <mesh position={[-0.5, 1.8, 0.5]} scale={[0.85, 0.9, 0.85]} castShadow receiveShadow>
+                <dodecahedronGeometry args={[1.5, 1]} />
+                <meshStandardMaterial color={item.color} roughness={0.82} />
+              </mesh>
+            </group>
+          )}
 
           {/* Manicured Roadside Hedge Bush next to tree */}
           <mesh position={[0, 0.6, 2.4]} castShadow receiveShadow>

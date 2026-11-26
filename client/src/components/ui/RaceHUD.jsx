@@ -259,69 +259,7 @@ export function RaceHUD({
         </svg>
       </div>
 
-      {/* SPEEDOMETER & GEAR GAUGE (Bottom-Center - Zero Overlap with Touch Controls) */}
-      <div
-        style={{
-          position: 'absolute',
-          bottom: showTouchControls ? '88px' : '20px',
-          left: '50%',
-          transform: 'translateX(-50%)',
-          textAlign: 'center',
-          background: 'rgba(8, 12, 18, 0.88)',
-          backdropFilter: 'blur(10px)',
-          padding: '8px 18px',
-          borderRadius: '14px',
-          border: '1px solid rgba(255, 255, 255, 0.16)',
-          boxShadow: '0 8px 30px rgba(0,0,0,0.6)',
-          minWidth: '135px',
-          pointerEvents: 'none',
-          zIndex: 14,
-          transition: 'bottom 0.25s ease-out',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'center' }}>
-          <span
-            style={{
-              fontSize: '36px',
-              fontWeight: '900',
-              fontStyle: 'italic',
-              letterSpacing: '1px',
-              color: speedKmh > 120 ? '#ff3b30' : speedKmh > 80 ? '#f7b500' : '#00e5ff',
-              textShadow: speedKmh > 100 ? '0 0 15px rgba(227,28,37,0.6)' : 'none',
-            }}
-          >
-            {speedKmh}
-          </span>
-          <span style={{ fontSize: '11px', color: '#aaa', marginLeft: '6px', fontWeight: 'bold' }}>KM/H</span>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '4px' }}>
-          <span
-            style={{
-              fontSize: '11px',
-              fontWeight: 'bold',
-              color: '#0a0d12',
-              background: '#00e5ff',
-              padding: '2px 8px',
-              borderRadius: '4px',
-              letterSpacing: '0.5px',
-            }}
-          >
-            GEAR {gear}
-          </span>
-          <div style={{ flex: 1, height: '6px', width: '70px', background: 'rgba(255,255,255,0.1)', borderRadius: '3px', overflow: 'hidden' }}>
-            <div
-              style={{
-                width: `${rpmPercent}%`,
-                height: '100%',
-                background: rpmPercent > 85 ? 'linear-gradient(90deg, #f7b500, #ff3b30)' : '#f7b500',
-                boxShadow: rpmPercent > 85 ? '0 0 8px #ff3b30' : 'none',
-                transition: 'width 0.05s',
-              }}
-            />
-          </div>
-        </div>
-      </div>
+      {/* Center speedometer has been relocated to bottom-right in hud.jsx for unobstructed bike viewing */}
 
     </div>
   );

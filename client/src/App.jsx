@@ -152,14 +152,24 @@ export default function App() {
     []
   );
 
-  // Live stopwatch during PLAYING
+  const [hasStartedDriving, setHasStartedDriving] = useState(false);
+
+  // Live stopwatch during PLAYING (starts only after player gives first throttle input)
   useEffect(() => {
     let interval;
     if (gameState === 'PLAYING') {
-      const start = performance.now();
+      let start = null;
       interval = setInterval(() => {
-        setRaceTime((performance.now() - start) / 1000);
+        if (inputState.gas && !start) {
+          start = performance.now();
+          setHasStartedDriving(true);
+        }
+        if (start) {
+          setRaceTime((performance.now() - start) / 1000);
+        }
       }, 50);
+    } else {
+      setHasStartedDriving(false);
     }
     return () => clearInterval(interval);
   }, [gameState]);
