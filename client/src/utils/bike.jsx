@@ -1,12 +1,12 @@
-import React, { useRef, useMemo, useLayoutEffect } from 'react';
+import React, { useRef, useMemo } from 'react';
 import { useFrame } from '@react-three/fiber';
-import { useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
 import { inputState } from './store';
 import { trackCurve, TRACK_LENGTH } from './trackPath';
 import { MotorcyclePhysics } from './physics';
 import { audioSystem } from './audio';
 import { racingCamera } from './camera';
+import ProceduralBike from '../components/game/ProceduralBike';
 import Rider from '../components/game/Rider';
 import ExhaustParticles from '../components/game/ExhaustParticles';
 import BikeVFX from '../components/game/BikeVFX';
@@ -62,16 +62,19 @@ export function BikeEntity({
   const hitNitros = useRef(new Set());
   const hitRamps = useRef(new Set());
   const collectedCoins = useRef(new Set());
+  const crashTimer = useRef(0);
+  const crashWobble = useRef(0);
 
-  // GLTF Bajaj Model
-  const { scene } = useGLTF('/bike.glb');
-
-  // Animation State Reference for Rider & VFX
+  // Animation State Reference for ProceduralBike, Rider & VFX
   const bikeStateRef = useRef({
     lean: 0,
     isAccelerating: false,
     isBraking: false,
     speedRatio: 0,
+    speedMs: 0,
+    steerInput: 0,
+    frontCompression: 0,
+    rearCompression: 0,
     isNitro: false,
     isAirborne: false,
     isWheelie: false,
@@ -79,19 +82,6 @@ export function BikeEntity({
     rpm: 1200,
     gear: 1,
   });
-
-  useLayoutEffect(() => {
-    scene.traverse((child) => {
-      if (!child.isMesh) return;
-      child.castShadow = true;
-      child.receiveShadow = true;
-      const mats = Array.isArray(child.material) ? child.material : [child.material];
-      mats.forEach((m) => {
-        if (m?.map) m.map.anisotropy = 8;
-        if (m) m.needsUpdate = true;
-      });
-    });
-  }, [scene]);
 
   useFrame((state, delta) => {
     if (!bikeGroup.current) return;
@@ -119,6 +109,19 @@ export function BikeEntity({
         new THREE.Vector3(0, 1, 0)
       );
       bikeGroup.current.quaternion.setFromRotationMatrix(startRotMatrix);
+      trackProgress.current = 0;
+      lateralOffset.current = 0;
+      lateralVelocity.current = 0;
+      currentLean.current = 0;
+      verticalOffset.current = 0;
+      verticalVelocity.current = 0;
+      isAirborne.current = false;
+      nitroTimer.current = 0;
+      hitObstacles.current.clear();
+      nearMissedTraffic.current.clear();
+      hitNitros.current.clear();
+      hitRamps.current.clear();
+      collectedCoins.current.clear();
       physics.reset(startPt, bikeGroup.current.quaternion);
       audioSystem.updateEngine(1200, 1, 0, false, false);
       return;
@@ -128,6 +131,15 @@ export function BikeEntity({
       audioSystem.updateEngine(1200, 1, 0, false, false);
       return;
     }
+
+    if (trackProgress.current >= 1.0) {
+      setGameState('FINISHED');
+      audioSystem.stop();
+      return;
+    }
+
+    if (crashTimer.current > 0) crashTimer.current -= delta;
+    crashWobble.current = THREE.MathUtils.lerp(crashWobble.current, 0, Math.min(1, delta * 7));
 
     // Nitro Timer
     if (nitroTimer.current > 0) nitroTimer.current -= delta;
@@ -304,8 +316,9 @@ export function BikeEntity({
     });
 
     // Update Bike Position
+    const wheelieLift = Math.max(0, physics.wheeliePitch) * 0.45;
     bikeGroup.current.position.x = pointOnCurve.x + rightVector.x * lateralOffset.current;
-    bikeGroup.current.position.y = pointOnCurve.y + 0.02 + verticalOffset.current;
+    bikeGroup.current.position.y = pointOnCurve.y + 0.02 + verticalOffset.current + wheelieLift;
     bikeGroup.current.position.z = pointOnCurve.z + rightVector.z * lateralOffset.current;
 
     // Heading Orientation
@@ -322,7 +335,51 @@ export function BikeEntity({
       new THREE.Vector3(0, 1, 0)
     );
     bikeGroup.current.quaternion.setFromRotationMatrix(rotMatrix);
-    bikeGroup.current.rotateZ(currentLean.current);
+    const wobbleZ = Math.sin(state.clock.elapsedTime * 34) * crashWobble.current;
+    bikeGroup.current.rotateZ(currentLean.current + wobbleZ);
+    bikeGroup.current.rotateX(physics.wheeliePitch + physics.stoppiePitch);
+
+    // Moving Traffic Collisions & Near-Misses
+    if (trafficRef?.current) {
+      trafficRef.current.forEach((veh) => {
+        const dist = bikeGroup.current.position.distanceTo(new THREE.Vector3(veh.x, veh.y, veh.z));
+        if (dist < 2.4 && crashTimer.current <= 0) {
+          crashTimer.current = 1.2;
+          physics.forwardVelocity = Math.max(4, physics.forwardVelocity * 0.30);
+          crashWobble.current = 0.45;
+          setScore((prev) => Math.max(0, prev - 500));
+          audioSystem.playCrash();
+          racingCamera.triggerImpactShake(0.6);
+          triggerFlash();
+        } else if (dist <= 4.2 && currentSpeed > 12 && !nearMissedTraffic.current.has(veh.id)) {
+          nearMissedTraffic.current.add(veh.id);
+          setTimeout(() => nearMissedTraffic.current.delete(veh.id), 3000);
+          setScore((prev) => prev + 150);
+          audioSystem.playNearMiss();
+          if (onNearMiss) onNearMiss();
+          if (stuntStatsRef?.current) stuntStatsRef.current.nearMissCount += 1;
+          if (onStunt) {
+            onStunt({ type: 'nearmiss', title: '⚡ TRAFFIC SLALOM!', points: 150 });
+          }
+        }
+      });
+    }
+
+    // Static Barricade Obstacles
+    obstacles.forEach((obs, index) => {
+      if (!hitObstacles.current.has(index)) {
+        const dist = bikeGroup.current.position.distanceTo(new THREE.Vector3(obs.x, obs.y || 0, obs.z));
+        if (dist < 1.9) {
+          hitObstacles.current.add(index);
+          physics.forwardVelocity = Math.max(5, physics.forwardVelocity * 0.38);
+          crashWobble.current = 0.35;
+          setScore((prev) => Math.max(0, prev - 400));
+          audioSystem.playCrash();
+          racingCamera.triggerImpactShake(0.45);
+          triggerFlash();
+        }
+      }
+    });
 
     // Brake Light Emissive
     if (brakeLightRef.current) {
@@ -348,11 +405,16 @@ export function BikeEntity({
       delta
     );
 
-    // Update Rider State Ref
+    // Update ProceduralBike & Rider State Ref
     bikeStateRef.current.lean = currentLean.current;
     bikeStateRef.current.isAccelerating = inputState.gas;
     bikeStateRef.current.isBraking = inputState.brake;
     bikeStateRef.current.speedRatio = speedRatio;
+    bikeStateRef.current.speedMs = currentSpeed;
+    bikeStateRef.current.steerInput = steerInput;
+    bikeStateRef.current.frontCompression = physics.frontSuspension.compression;
+    bikeStateRef.current.rearCompression = physics.rearSuspension.compression;
+    bikeStateRef.current.isWheelie = physics.wheeliePitch > 0.08;
     bikeStateRef.current.isNitro = isNitro;
     bikeStateRef.current.isAirborne = isAirborne.current;
     bikeStateRef.current.isScraping = isScraping.current;
@@ -360,15 +422,19 @@ export function BikeEntity({
 
   return (
     <group ref={bikeGroup} position={[0, 0, 0]}>
-      {/* 3D Bajaj Motorcycle Model */}
-      <primitive object={scene} scale={2.0} rotation={[0, Math.PI, 0]} />
+      {/* Articulated 3D Motorcycle (spinning spoked wheels, steering fork, working suspension) */}
+      <ProceduralBike
+        bikeStateRef={bikeStateRef}
+        accentColor={selectedBike.color}
+        brakeLightRef={brakeLightRef}
+      />
 
       {/* 3D Realistic Racer Character firmly seated on saddle */}
       <Rider
         bikeStateRef={bikeStateRef}
         accentColor={selectedBike.color}
-        scale={1.38}
-        position={[0, 0.92, -0.02]}
+        scale={1.25}
+        position={[0, 0.88, -0.04]}
         rotation={[0, Math.PI, 0]}
       />
 
@@ -380,17 +446,6 @@ export function BikeEntity({
 
       {/* Friction Sparks on Scraping Hard Lean */}
       <FrictionSparks position={[0, 0.15, 0.8]} active={isScraping.current} />
-
-      {/* LED Taillight */}
-      <mesh ref={brakeLightRef} position={[0, 1.55, 1.75]}>
-        <boxGeometry args={[0.32, 0.10, 0.08]} />
-        <meshStandardMaterial
-          color="#ff0000"
-          emissive="#ff1111"
-          emissiveIntensity={0.8}
-          roughness={0.2}
-        />
-      </mesh>
     </group>
   );
 }
