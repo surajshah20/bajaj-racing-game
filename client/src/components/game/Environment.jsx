@@ -26,6 +26,30 @@ function mulberry32(a) {
   };
 }
 
+function bakePart(geo, hexColor, { pos, rot, scale } = {}) {
+  const g = geo.index ? geo.toNonIndexed() : geo.clone();
+  if (g.attributes.uv) g.deleteAttribute('uv');
+  if (scale) g.scale(scale[0], scale[1], scale[2]);
+  if (rot) {
+    if (rot[0]) g.rotateX(rot[0]);
+    if (rot[1]) g.rotateY(rot[1]);
+    if (rot[2]) g.rotateZ(rot[2]);
+  }
+  if (pos) g.translate(pos[0], pos[1], pos[2]);
+  g.computeVertexNormals();
+
+  const count = g.attributes.position.count;
+  const colors = new Float32Array(count * 3);
+  const c = new THREE.Color(hexColor);
+  for (let i = 0; i < count; i++) {
+    colors[i * 3] = c.r;
+    colors[i * 3 + 1] = c.g;
+    colors[i * 3 + 2] = c.b;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  return g;
+}
+
 const hash = (x, y) => {
   const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
   return s - Math.floor(s);
@@ -758,6 +782,20 @@ export function Track() {
   );
 
   const flyoverPillars = useMemo(() => buildFlyoverPillars(), []);
+  const pillarsRef = useRef();
+
+  useLayoutEffect(() => {
+    if (!pillarsRef.current) return;
+    const dummy = new THREE.Object3D();
+    flyoverPillars.forEach((pil, idx) => {
+      dummy.position.set(pil.x, pil.y, pil.z);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, pil.h, 1);
+      dummy.updateMatrix();
+      pillarsRef.current.setMatrixAt(idx, dummy.matrix);
+    });
+    pillarsRef.current.instanceMatrix.needsUpdate = true;
+  }, [flyoverPillars]);
 
   const maps = useMemo(
     () => ({
@@ -778,13 +816,13 @@ export function Track() {
         <meshStandardMaterial map={maps.grass} roughness={1} />
       </mesh>
 
-      {/* Flyover Bridge Support Columns reaching from elevated highway down to ground */}
-      {flyoverPillars.map((pil, idx) => (
-        <mesh key={`pil-${idx}`} position={[pil.x, pil.y, pil.z]} castShadow receiveShadow>
-          <cylinderGeometry args={[0.7, 0.85, pil.h, 12]} />
+      {/* Instanced Flyover Bridge Support Columns */}
+      {flyoverPillars.length > 0 && (
+        <instancedMesh ref={pillarsRef} args={[undefined, undefined, flyoverPillars.length]} receiveShadow>
+          <cylinderGeometry args={[0.7, 0.85, 1, 10]} />
           <meshStandardMaterial color="#686b73" roughness={0.7} />
-        </mesh>
-      ))}
+        </instancedMesh>
+      )}
 
       {/* Concrete Sidewalks flanking the roadway */}
       {[geos.sidewalkL, geos.sidewalkR].map((g, i) => (
@@ -1038,17 +1076,19 @@ function RoadsideStreetlights({ count = 70 }) {
   }, []);
 
   return (
-    <instancedMesh ref={polesRef} args={[poleGeo, undefined, count * 2]} castShadow frustumCulled={false}>
+    <instancedMesh ref={polesRef} args={[poleGeo, undefined, count * 2]} frustumCulled={false}>
       <meshStandardMaterial color="#60646c" metalness={0.65} roughness={0.35} />
     </instancedMesh>
   );
 }
 
 /* ------------------------------------------------------------------ */
-/*  Wooden Utility / Telegraph Poles with Drooping Cables (Matching Reference) */
+/*  Instanced Wooden Utility / Telegraph Poles with Drooping Cables   */
 /* ------------------------------------------------------------------ */
 
-function RoadsideUtilityPoles({ count = 80 }) {
+function RoadsideUtilityPoles({ count = 85 }) {
+  const meshRef = useRef();
+
   const poles = useMemo(() => {
     const list = [];
     for (let i = 0; i < count; i++) {
@@ -1057,7 +1097,6 @@ function RoadsideUtilityPoles({ count = 80 }) {
       const tg = trackCurve.getTangentAt(t);
       const norm = new THREE.Vector3(-tg.z, 0, tg.x).normalize();
       const rotY = Math.atan2(tg.x, tg.z);
-      // Place poles along both outer sidewalks (~11.8m from road centerline)
       [-11.8, 11.8].forEach((offset) => {
         list.push({
           x: p.x + norm.x * offset,
@@ -1070,43 +1109,45 @@ function RoadsideUtilityPoles({ count = 80 }) {
     return list;
   }, [count]);
 
+  const mergedPoleGeo = useMemo(() => {
+    const parts = [];
+    // Main wooden pole
+    parts.push(bakePart(new THREE.CylinderGeometry(0.15, 0.22, 8.4, 8), '#54412e', { pos: [0, 4.2, 0] }));
+    // Horizontal wooden crossbar
+    parts.push(bakePart(new THREE.BoxGeometry(0.18, 0.18, 2.4), '#423322', { pos: [0, 7.8, 0], rot: [0, Math.PI / 2, 0] }));
+    // 4 Ceramic insulators
+    [-0.9, -0.3, 0.3, 0.9].forEach((iz) => {
+      parts.push(bakePart(new THREE.CylinderGeometry(0.045, 0.055, 0.22, 6), '#e5ecf0', { pos: [0, 8.0, iz] }));
+    });
+    // Overhead cable span
+    parts.push(bakePart(new THREE.CylinderGeometry(0.012, 0.012, 8.2, 4), '#1a1c1e', { pos: [0, 7.7, 4.0], rot: [0.04, 0, 0] }));
+    return mergeGeometries(parts, false);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!meshRef.current) return;
+    const dummy = new THREE.Object3D();
+    poles.forEach((pole, idx) => {
+      dummy.position.set(pole.x, pole.y, pole.z);
+      dummy.rotation.set(0, pole.rotY, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      meshRef.current.setMatrixAt(idx, dummy.matrix);
+    });
+    meshRef.current.instanceMatrix.needsUpdate = true;
+  }, [poles]);
+
   return (
-    <group>
-      {poles.map((pole, idx) => (
-        <group key={`pole-${idx}`} position={[pole.x, pole.y, pole.z]} rotation={[0, pole.rotY, 0]}>
-          {/* Main Wooden Pole */}
-          <mesh position={[0, 4.2, 0]} castShadow>
-            <cylinderGeometry args={[0.15, 0.22, 8.4, 8]} />
-            <meshStandardMaterial color="#54412e" roughness={0.9} />
-          </mesh>
-          {/* Horizontal Wooden Crossbar */}
-          <mesh position={[0, 7.8, 0]} rotation={[0, Math.PI / 2, 0]} castShadow>
-            <boxGeometry args={[0.18, 0.18, 2.4]} />
-            <meshStandardMaterial color="#423322" roughness={0.9} />
-          </mesh>
-          {/* Ceramic Insulators */}
-          {[-0.9, -0.3, 0.3, 0.9].map((iz) => (
-            <mesh key={iz} position={[0, 8.0, iz]}>
-              <cylinderGeometry args={[0.045, 0.055, 0.22, 6]} />
-              <meshStandardMaterial color="#e5ecf0" roughness={0.2} metalness={0.1} />
-            </mesh>
-          ))}
-          {/* Drooping Overhead Cable Span to next segment */}
-          <mesh position={[0, 7.7, 4.0]} rotation={[0.04, 0, 0]}>
-            <cylinderGeometry args={[0.012, 0.012, 8.2, 4]} />
-            <meshStandardMaterial color="#1a1c1e" roughness={0.5} />
-          </mesh>
-        </group>
-      ))}
-    </group>
+    <instancedMesh ref={meshRef} args={[mergedPoleGeo, undefined, poles.length]} receiveShadow frustumCulled={false}>
+      <meshStandardMaterial vertexColors roughness={0.85} />
+    </instancedMesh>
   );
 }
 
 /* ------------------------------------------------------------------ */
-/*  Dense Roadside Foliage: Autumn & Green Trees + Manicured Hedges   */
+/*  Instanced Roadside Foliage: Autumn & Green Trees + Hedges         */
 /* ------------------------------------------------------------------ */
 
-// Reference image colors: vibrant golden autumn yellows + lush deep greens
 const FOLIAGE_COLORS = [
   '#f5a700', // Bright Golden Autumn Yellow
   '#e68900', // Rich Amber Orange
@@ -1116,10 +1157,17 @@ const FOLIAGE_COLORS = [
   '#235c1f', // Forest Green
 ];
 
-function RoadsideTreesAndHedges({ count = 90 }) {
-  const items = useMemo(() => {
+function RoadsideTreesAndHedges({ count = 95 }) {
+  const trunkHedgeRef = useRef();
+  const pineCanopyRef = useRef();
+  const broadleafCanopyRef = useRef();
+
+  const { pineItems, broadleafItems, allItems } = useMemo(() => {
     const rnd = mulberry32(314);
-    const list = [];
+    const all = [];
+    const pines = [];
+    const broadleafs = [];
+
     for (let i = 0; i < count; i++) {
       const t = i / count;
       const p = trackCurve.getPointAt(t);
@@ -1127,79 +1175,120 @@ function RoadsideTreesAndHedges({ count = 90 }) {
       const norm = new THREE.Vector3(-tg.z, 0, tg.x).normalize();
       const rotY = Math.atan2(tg.x, tg.z);
 
-      // Trees along left & right sides
       [-1, 1].forEach((side) => {
-        const dist = 14.2 + rnd() * 2.5; // Just past the sidewalk
-        const isAutumn = (i % 2 === 0) || (rnd() > 0.45);
+        const dist = 14.2 + rnd() * 2.5;
+        const isAutumn = i % 2 === 0 || rnd() > 0.45;
         const color = isAutumn
-          ? FOLIAGE_COLORS[Math.floor(rnd() * 3)] // Autumn yellows/oranges
-          : FOLIAGE_COLORS[3 + Math.floor(rnd() * 3)]; // Greens
+          ? FOLIAGE_COLORS[Math.floor(rnd() * 3)]
+          : FOLIAGE_COLORS[3 + Math.floor(rnd() * 3)];
         const scale = 1.0 + rnd() * 0.45;
+        const type = rnd() > 0.65 ? 'pine' : (rnd() > 0.35 ? 'oak' : 'birch');
 
-        list.push({
+        const item = {
           x: p.x + norm.x * dist * side,
           y: p.y,
           z: p.z + norm.z * dist * side,
           rotY: rotY + (rnd() - 0.5) * 0.4,
           color,
           scale,
-          type: rnd() > 0.65 ? 'pine' : (rnd() > 0.35 ? 'oak' : 'birch'),
-        });
+          type,
+        };
+        all.push(item);
+        if (type === 'pine') pines.push(item);
+        else broadleafs.push(item);
       });
     }
-    return list;
+    return { pineItems: pines, broadleafItems: broadleafs, allItems: all };
   }, [count]);
+
+  // 1. Merged Trunk + Manicured Hedge Geometry
+  const trunkHedgeGeo = useMemo(() => {
+    const parts = [
+      bakePart(new THREE.CylinderGeometry(0.22, 0.35, 4.0, 8), '#4a3b2c', { pos: [0, 2.0, 0] }),
+      bakePart(new THREE.BoxGeometry(1.6, 1.2, 3.2), '#2d6e24', { pos: [0, 0.6, 2.4] }),
+    ];
+    return mergeGeometries(parts, false);
+  }, []);
+
+  // 2. Merged Pine Canopy Geometry (3 tiered cones)
+  const pineCanopyGeo = useMemo(() => {
+    const parts = [
+      bakePart(new THREE.ConeGeometry(2.4, 3.5, 7), '#ffffff', { pos: [0, 3.8, 0] }),
+      bakePart(new THREE.ConeGeometry(1.9, 3.0, 7), '#ffffff', { pos: [0, 5.8, 0] }),
+      bakePart(new THREE.ConeGeometry(1.3, 2.4, 6), '#ffffff', { pos: [0, 7.6, 0] }),
+    ];
+    return mergeGeometries(parts, false);
+  }, []);
+
+  // 3. Merged Broadleaf Canopy Geometry (3 organic dodecahedron clusters)
+  const broadleafCanopyGeo = useMemo(() => {
+    const parts = [
+      bakePart(new THREE.DodecahedronGeometry(2.2, 1), '#ffffff', { pos: [0, 4.2, 0], scale: [1.1, 0.9, 1.2] }),
+      bakePart(new THREE.DodecahedronGeometry(1.7, 1), '#ffffff', { pos: [0.6, 5.8, -0.4], scale: [0.9, 0.85, 0.9] }),
+      bakePart(new THREE.DodecahedronGeometry(1.5, 1), '#ffffff', { pos: [-0.5, 6.0, 0.5], scale: [0.85, 0.9, 0.85] }),
+    ];
+    return mergeGeometries(parts, false);
+  }, []);
+
+  useLayoutEffect(() => {
+    const dummy = new THREE.Object3D();
+    const col = new THREE.Color();
+
+    if (trunkHedgeRef.current) {
+      allItems.forEach((item, idx) => {
+        dummy.position.set(item.x, item.y, item.z);
+        dummy.rotation.set(0, item.rotY, 0);
+        dummy.scale.setScalar(item.scale);
+        dummy.updateMatrix();
+        trunkHedgeRef.current.setMatrixAt(idx, dummy.matrix);
+      });
+      trunkHedgeRef.current.instanceMatrix.needsUpdate = true;
+    }
+
+    if (pineCanopyRef.current) {
+      pineItems.forEach((item, idx) => {
+        dummy.position.set(item.x, item.y, item.z);
+        dummy.rotation.set(0, item.rotY, 0);
+        dummy.scale.setScalar(item.scale);
+        dummy.updateMatrix();
+        pineCanopyRef.current.setMatrixAt(idx, dummy.matrix);
+        col.set(item.color);
+        pineCanopyRef.current.setColorAt(idx, col);
+      });
+      pineCanopyRef.current.instanceMatrix.needsUpdate = true;
+      if (pineCanopyRef.current.instanceColor) pineCanopyRef.current.instanceColor.needsUpdate = true;
+    }
+
+    if (broadleafCanopyRef.current) {
+      broadleafItems.forEach((item, idx) => {
+        dummy.position.set(item.x, item.y, item.z);
+        dummy.rotation.set(0, item.rotY, 0);
+        dummy.scale.setScalar(item.scale);
+        dummy.updateMatrix();
+        broadleafCanopyRef.current.setMatrixAt(idx, dummy.matrix);
+        col.set(item.color);
+        broadleafCanopyRef.current.setColorAt(idx, col);
+      });
+      broadleafCanopyRef.current.instanceMatrix.needsUpdate = true;
+      if (broadleafCanopyRef.current.instanceColor) broadleafCanopyRef.current.instanceColor.needsUpdate = true;
+    }
+  }, [allItems, pineItems, broadleafItems]);
 
   return (
     <group>
-      {items.map((item, idx) => (
-        <group key={`tree-${idx}`} position={[item.x, item.y, item.z]} rotation={[0, item.rotY, 0]} scale={item.scale}>
-          {/* Tree Trunk */}
-          <mesh position={[0, 2.0, 0]} castShadow>
-            <cylinderGeometry args={[0.22, 0.35, 4.0, 8]} />
-            <meshStandardMaterial color="#4a3b2c" roughness={0.9} />
-          </mesh>
-          {/* Realistic Natural Canopy (Varied Pine, Birch, Oak shapes - no uniform lollipops) */}
-          {item.type === 'pine' ? (
-            <group position={[0, 3.8, 0]}>
-              <mesh position={[0, 0, 0]} castShadow receiveShadow>
-                <coneGeometry args={[2.4, 3.5, 7]} />
-                <meshStandardMaterial color={item.color} roughness={0.85} />
-              </mesh>
-              <mesh position={[0, 2.0, 0]} castShadow receiveShadow>
-                <coneGeometry args={[1.9, 3.0, 7]} />
-                <meshStandardMaterial color={item.color} roughness={0.85} />
-              </mesh>
-              <mesh position={[0, 3.8, 0]} castShadow receiveShadow>
-                <coneGeometry args={[1.3, 2.4, 6]} />
-                <meshStandardMaterial color={item.color} roughness={0.85} />
-              </mesh>
-            </group>
-          ) : (
-            <group position={[0, 4.2, 0]}>
-              {/* Organic broadleaf tree clusters */}
-              <mesh position={[0, 0, 0]} scale={[1.1, 0.9, 1.2]} castShadow receiveShadow>
-                <dodecahedronGeometry args={[2.2, 1]} />
-                <meshStandardMaterial color={item.color} roughness={0.82} />
-              </mesh>
-              <mesh position={[0.6, 1.6, -0.4]} scale={[0.9, 0.85, 0.9]} castShadow receiveShadow>
-                <dodecahedronGeometry args={[1.7, 1]} />
-                <meshStandardMaterial color={item.color} roughness={0.82} />
-              </mesh>
-              <mesh position={[-0.5, 1.8, 0.5]} scale={[0.85, 0.9, 0.85]} castShadow receiveShadow>
-                <dodecahedronGeometry args={[1.5, 1]} />
-                <meshStandardMaterial color={item.color} roughness={0.82} />
-              </mesh>
-            </group>
-          )}
-
-          {/* Manicured Roadside Hedge Bush next to tree */}
-          <mesh position={[0, 0.6, 2.4]} castShadow receiveShadow>
-            <boxGeometry args={[1.6, 1.2, 3.2]} />
-            <meshStandardMaterial color="#2d6e24" roughness={0.85} />
-          </mesh>
-        </group>
-      ))}
+      <instancedMesh ref={trunkHedgeRef} args={[trunkHedgeGeo, undefined, allItems.length]} receiveShadow frustumCulled={false}>
+        <meshStandardMaterial vertexColors roughness={0.88} />
+      </instancedMesh>
+      {pineItems.length > 0 && (
+        <instancedMesh ref={pineCanopyRef} args={[pineCanopyGeo, undefined, pineItems.length]} receiveShadow frustumCulled={false}>
+          <meshStandardMaterial roughness={0.85} />
+        </instancedMesh>
+      )}
+      {broadleafItems.length > 0 && (
+        <instancedMesh ref={broadleafCanopyRef} args={[broadleafCanopyGeo, undefined, broadleafItems.length]} receiveShadow frustumCulled={false}>
+          <meshStandardMaterial roughness={0.82} />
+        </instancedMesh>
+      )}
     </group>
   );
 }
@@ -1217,105 +1306,73 @@ const HOUSE_VARIANTS = [
   { siding: '#e6e1d5', trim: '#2d4b35', roof: '#52606d', style: 'slate' },   // Off-white siding, green shutter accents
 ];
 
-function SuburbanHouse({ position, rotation, variant = 0 }) {
-  const v = HOUSE_VARIANTS[variant % HOUSE_VARIANTS.length];
+function buildMergedHouseGeo(variantIndex) {
+  const v = HOUSE_VARIANTS[variantIndex % HOUSE_VARIANTS.length];
+  const parts = [];
 
+  // Front yard lawn grass & picket fence
+  parts.push(bakePart(new THREE.BoxGeometry(13.5, 0.1, 10), '#427830', { pos: [0, 0.05, 3.0] }));
+  parts.push(bakePart(new THREE.BoxGeometry(13.5, 0.8, 0.2), '#ffffff', { pos: [0, 0.45, 7.6] }));
+
+  // Main 2-story body
+  parts.push(bakePart(new THREE.BoxGeometry(10.5, 7.0, 8.5), v.siding, { pos: [0, 3.5, 0] }));
+
+  // 4 corner trims
+  [-5.25, 5.25].forEach((cx) =>
+    [-4.25, 4.25].forEach((cz) => {
+      parts.push(bakePart(new THREE.BoxGeometry(0.3, 7.05, 0.3), v.trim, { pos: [cx, 3.5, cz] }));
+    })
+  );
+
+  // Pitched gable roof + overhanging eaves
+  parts.push(bakePart(new THREE.CylinderGeometry(0.2, 6.6, 8.8, 3), v.roof, { pos: [0, 9.2, 0] }));
+  parts.push(bakePart(new THREE.BoxGeometry(11.5, 0.3, 9.4), '#2d2e33', { pos: [0, 7.15, 0] }));
+
+  // Front door + awning
+  parts.push(bakePart(new THREE.BoxGeometry(1.5, 2.8, 0.12), '#2b3e50', { pos: [0, 1.4, 4.3] }));
+  parts.push(bakePart(new THREE.BoxGeometry(2.5, 0.2, 1.2), v.roof, { pos: [0, 2.9, 4.7] }));
+
+  // Lower windows + mullions
+  [-3.2, 3.2].forEach((wx) => {
+    parts.push(bakePart(new THREE.BoxGeometry(1.8, 2.0, 0.12), '#1f3b5c', { pos: [wx, 1.8, 4.3] }));
+    parts.push(bakePart(new THREE.BoxGeometry(0.12, 1.9, 0.08), v.trim, { pos: [wx, 1.8, 4.38] }));
+    parts.push(bakePart(new THREE.BoxGeometry(1.7, 0.12, 0.08), v.trim, { pos: [wx, 1.8, 4.38] }));
+  });
+
+  // Upper windows + mullions
+  [-2.8, 0, 2.8].forEach((wx) => {
+    parts.push(bakePart(new THREE.BoxGeometry(1.6, 1.8, 0.12), '#1f3b5c', { pos: [wx, 5.0, 4.3] }));
+    parts.push(bakePart(new THREE.BoxGeometry(0.1, 1.7, 0.08), v.trim, { pos: [wx, 5.0, 4.38] }));
+    parts.push(bakePart(new THREE.BoxGeometry(1.5, 0.1, 0.08), v.trim, { pos: [wx, 5.0, 4.38] }));
+  });
+
+  // Rooftop brick chimney
+  parts.push(bakePart(new THREE.BoxGeometry(1.0, 2.2, 1.0), '#8a3d24', { pos: [3.2, 9.4, 1.2] }));
+
+  return mergeGeometries(parts, false);
+}
+
+function InstancedHouseBatch({ variantGeo, items }) {
+  const meshRef = useRef();
+
+  useLayoutEffect(() => {
+    if (!meshRef.current || items.length === 0) return;
+    const dummy = new THREE.Object3D();
+    items.forEach((h, idx) => {
+      dummy.position.set(h.x, h.y, h.z);
+      dummy.rotation.set(0, h.rotY, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      meshRef.current.setMatrixAt(idx, dummy.matrix);
+    });
+    meshRef.current.instanceMatrix.needsUpdate = true;
+  }, [items]);
+
+  if (items.length === 0) return null;
   return (
-    <group position={position} rotation={rotation}>
-      {/* Front Yard Lawn Grass Base */}
-      <mesh position={[0, 0.05, 3.0]} receiveShadow>
-        <boxGeometry args={[13.5, 0.1, 10]} />
-        <meshStandardMaterial color="#427830" roughness={0.9} />
-      </mesh>
-      {/* Front Yard Picket / Stone Fence */}
-      <mesh position={[0, 0.45, 7.6]} castShadow>
-        <boxGeometry args={[13.5, 0.8, 0.2]} />
-        <meshStandardMaterial color="#ffffff" roughness={0.5} />
-      </mesh>
-
-      {/* Main 2-Story House Body */}
-      <mesh position={[0, 3.5, 0]} castShadow receiveShadow>
-        <boxGeometry args={[10.5, 7.0, 8.5]} />
-        <meshStandardMaterial color={v.siding} roughness={0.7} />
-      </mesh>
-
-      {/* Corner White Vertical Trims */}
-      {[-5.25, 5.25].map((cx) =>
-        [-4.25, 4.25].map((cz) => (
-          <mesh key={`${cx}-${cz}`} position={[cx, 3.5, cz]}>
-            <boxGeometry args={[0.3, 7.05, 0.3]} />
-            <meshStandardMaterial color={v.trim} roughness={0.5} />
-          </mesh>
-        ))
-      )}
-
-      {/* Classic Pitched Gable Roof with Overhang */}
-      <group position={[0, 7.0, 0]}>
-        {/* Main Triangular Gable Roof Prism */}
-        <mesh position={[0, 2.2, 0]} rotation={[0, 0, 0]} castShadow>
-          <cylinderGeometry args={[0.2, 6.6, 8.8, 3]} />
-          <meshStandardMaterial color={v.roof} roughness={0.65} />
-        </mesh>
-        {/* Overhanging Roof Eaves */}
-        <mesh position={[0, 0.15, 0]}>
-          <boxGeometry args={[11.5, 0.3, 9.4]} />
-          <meshStandardMaterial color="#2d2e33" roughness={0.6} />
-        </mesh>
-      </group>
-
-      {/* Front Door with Porch Entry Awning */}
-      <mesh position={[0, 1.4, 4.3]} castShadow>
-        <boxGeometry args={[1.5, 2.8, 0.12]} />
-        <meshStandardMaterial color="#2b3e50" roughness={0.4} />
-      </mesh>
-      <mesh position={[0, 2.9, 4.7]} castShadow>
-        <boxGeometry args={[2.5, 0.2, 1.2]} />
-        <meshStandardMaterial color={v.roof} roughness={0.6} />
-      </mesh>
-
-      {/* Multi-Pane Glass Windows with White Trim */}
-      {[-3.2, 3.2].map((wx) => (
-        <group key={`w-lower-${wx}`} position={[wx, 1.8, 4.3]}>
-          <mesh>
-            <boxGeometry args={[1.8, 2.0, 0.12]} />
-            <meshStandardMaterial color="#1f3b5c" roughness={0.2} metalness={0.7} />
-          </mesh>
-          {/* White Window Mullions / Cross Frame */}
-          <mesh position={[0, 0, 0.08]}>
-            <boxGeometry args={[0.12, 1.9, 0.08]} />
-            <meshStandardMaterial color={v.trim} roughness={0.4} />
-          </mesh>
-          <mesh position={[0, 0, 0.08]}>
-            <boxGeometry args={[1.7, 0.12, 0.08]} />
-            <meshStandardMaterial color={v.trim} roughness={0.4} />
-          </mesh>
-        </group>
-      ))}
-
-      {/* Upper Floor Windows */}
-      {[-2.8, 0, 2.8].map((wx) => (
-        <group key={`w-upper-${wx}`} position={[wx, 5.0, 4.3]}>
-          <mesh>
-            <boxGeometry args={[1.6, 1.8, 0.12]} />
-            <meshStandardMaterial color="#1f3b5c" roughness={0.2} metalness={0.7} />
-          </mesh>
-          <mesh position={[0, 0, 0.08]}>
-            <boxGeometry args={[0.1, 1.7, 0.08]} />
-            <meshStandardMaterial color={v.trim} roughness={0.4} />
-          </mesh>
-          <mesh position={[0, 0, 0.08]}>
-            <boxGeometry args={[1.5, 0.1, 0.08]} />
-            <meshStandardMaterial color={v.trim} roughness={0.4} />
-          </mesh>
-        </group>
-      ))}
-
-      {/* Rooftop Brick Chimney */}
-      <mesh position={[3.2, 9.4, 1.2]} castShadow>
-        <boxGeometry args={[1.0, 2.2, 1.0]} />
-        <meshStandardMaterial color="#8a3d24" roughness={0.9} />
-      </mesh>
-    </group>
+    <instancedMesh ref={meshRef} args={[variantGeo, undefined, items.length]} receiveShadow frustumCulled={false}>
+      <meshStandardMaterial vertexColors roughness={0.75} />
+    </instancedMesh>
   );
 }
 
@@ -1389,45 +1446,46 @@ function NewariPagodaTemple({ position, rotation }) {
 /*  Dense Circuit Houses (Replacing Plain Generic Skyscrapers)        */
 /* ------------------------------------------------------------------ */
 
-function CircuitHousesAndTown({ count = 55 }) {
-  const houses = useMemo(() => {
+function CircuitHousesAndTown({ count = 60 }) {
+  const variantGeos = useMemo(
+    () => HOUSE_VARIANTS.map((_, idx) => buildMergedHouseGeo(idx)),
+    []
+  );
+
+  const groupedHouses = useMemo(() => {
     const rnd = mulberry32(888);
-    const list = [];
+    const groups = HOUSE_VARIANTS.map(() => []);
     for (let i = 0; i < count; i++) {
       const t = i / count;
-      // Skip mega ramp jump flight corridors
       if (isTooCloseToRamp(t)) continue;
       const p = trackCurve.getPointAt(t);
       const tg = trackCurve.getTangentAt(t);
       const norm = new THREE.Vector3(-tg.z, 0, tg.x).normalize();
       const rotY = Math.atan2(tg.x, tg.z);
 
-      // Flank both sides of the roadway with front-facing suburban & Nepali houses
       [-1, 1].forEach((side) => {
-        const dist = 21.0 + rnd() * 8.0; // Sits neatly behind the sidewalk hedges
+        const dist = 21.0 + rnd() * 8.0;
         const variant = Math.floor(rnd() * HOUSE_VARIANTS.length);
         const houseRotY = rotY + (side > 0 ? -Math.PI / 2 : Math.PI / 2) + (rnd() - 0.5) * 0.15;
 
-        list.push({
+        groups[variant].push({
           x: p.x + norm.x * dist * side,
           y: p.y,
           z: p.z + norm.z * dist * side,
           rotY: houseRotY,
-          variant,
         });
       });
     }
-    return list;
+    return groups;
   }, [count]);
 
   return (
     <group>
-      {houses.map((h, idx) => (
-        <SuburbanHouse
-          key={`sh-${idx}`}
-          position={[h.x, h.y, h.z]}
-          rotation={[0, h.rotY, 0]}
-          variant={h.variant}
+      {groupedHouses.map((items, variantIdx) => (
+        <InstancedHouseBatch
+          key={`hb-${variantIdx}`}
+          variantGeo={variantGeos[variantIdx]}
+          items={items}
         />
       ))}
       {/* Distinct Heritage Pagoda Temples situated well beyond sidewalks & hedges (28m offset) */}
@@ -1611,10 +1669,10 @@ export function FinishLine() {
 
 const SUN = [240, 200, -220]; // Autumn sun lighting the valley and mountains
 
-export function Atmosphere({ sun = SUN, followRef, shadowSize = 2048 }) {
+export function Atmosphere({ sun = SUN, followRef, shadowSize = 1024 }) {
   const light = useRef();
   const target = useMemo(() => new THREE.Object3D(), []);
-  const offset = useMemo(() => new THREE.Vector3(...sun).normalize().multiplyScalar(130), [sun]);
+  const offset = useMemo(() => new THREE.Vector3(...sun).normalize().multiplyScalar(90), [sun]);
   const sunDir = useMemo(() => new THREE.Vector3(...sun).normalize().multiplyScalar(30), [sun]);
 
   useLayoutEffect(() => {
@@ -1649,13 +1707,13 @@ export function Atmosphere({ sun = SUN, followRef, shadowSize = 2048 }) {
         color="#fff4e0"
         castShadow
         shadow-mapSize={[shadowSize, shadowSize]}
-        shadow-bias={-0.0004}
-        shadow-camera-left={-85}
-        shadow-camera-right={85}
-        shadow-camera-top={85}
-        shadow-camera-bottom={-85}
+        shadow-bias={-0.0005}
+        shadow-camera-left={-38}
+        shadow-camera-right={38}
+        shadow-camera-top={38}
+        shadow-camera-bottom={-38}
         shadow-camera-near={1}
-        shadow-camera-far={450}
+        shadow-camera-far={240}
       />
       <primitive object={target} />
     </>

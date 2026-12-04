@@ -1,16 +1,272 @@
-import { useState } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { Canvas, useFrame } from '@react-three/fiber';
+import { ContactShadows, Environment, OrbitControls } from '@react-three/drei';
+import * as THREE from 'three';
 import { BAJAJ_BIKES } from '../../utils/bikeConfig';
 import { CHECKPOINTS } from '../../utils/trackPath';
 import { engineAudio } from '../../utils/store';
+import ProceduralBike from '../game/ProceduralBike';
+
+/* ------------------------------------------------------------------ */
+/*  Subtle Circular Floor Glow Texture (No External Assets)           */
+/* ------------------------------------------------------------------ */
+
+function createFloorGlowTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  const grad = ctx.createRadialGradient(128, 128, 10, 128, 128, 128);
+  grad.addColorStop(0, 'rgba(0, 102, 204, 0.22)');
+  grad.addColorStop(0.45, 'rgba(30, 60, 100, 0.10)');
+  grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 256);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/* ------------------------------------------------------------------ */
+/*  3D Studio Showcase Stage (Front-Left Hero Framing + OrbitControls)*/
+/* ------------------------------------------------------------------ */
+
+function StudioBikeModel({ bikeId, accentColor, reducedMotion }) {
+  const groupRef = useRef();
+  const targetYawRef = useRef(0);
+  const currentYawRef = useRef(0);
+  const prevBikeIdRef = useRef(bikeId);
+
+  const previewStateRef = useRef({
+    speedMs: 0,
+    speedRatio: 0,
+    steerInput: 0.14,
+    frontCompression: 0.12,
+    rearCompression: 0.15,
+  });
+
+  useEffect(() => {
+    if (prevBikeIdRef.current !== bikeId) {
+      prevBikeIdRef.current = bikeId;
+      // Subtle showcase turn transition when switching bikes
+      if (!reducedMotion) {
+        targetYawRef.current += 0.35;
+      }
+    }
+  }, [bikeId, reducedMotion]);
+
+  useFrame((_, delta) => {
+    if (!groupRef.current) return;
+    currentYawRef.current = THREE.MathUtils.lerp(
+      currentYawRef.current,
+      targetYawRef.current,
+      Math.min(1, delta * 5.5)
+    );
+    groupRef.current.rotation.y = currentYawRef.current;
+  });
+
+  return (
+    <group ref={groupRef} position={[0, -0.78, 0]}>
+      <ProceduralBike bikeStateRef={previewStateRef} accentColor={accentColor} />
+    </group>
+  );
+}
+
+function StudioShowroomCanvas({ bikeId, accentColor, reducedMotion }) {
+  const [isDragging, setIsDragging] = useState(false);
+  const controlsRef = useRef();
+  const floorGlowTex = useMemo(() => createFloorGlowTexture(), []);
+
+  // Smoothly reset camera polar/azimuth slightly when switching bikes
+  useEffect(() => {
+    if (!controlsRef.current || reducedMotion) return;
+    controlsRef.current.update();
+  }, [bikeId, reducedMotion]);
+
+  return (
+    <div
+      className={`garage-canvas-layer ${isDragging ? 'is-dragging' : ''}`}
+      aria-label="Interactive 3D motorcycle preview. Drag to rotate."
+    >
+      <Canvas
+        shadows
+        dpr={[1, 2]}
+        camera={{ position: [-2.35, 0.58, -2.65], fov: 35, near: 0.1, far: 50 }}
+        gl={{
+          antialias: true,
+          alpha: true,
+          toneMapping: THREE.ACESFilmicToneMapping,
+          toneMappingExposure: 1.0,
+          outputColorSpace: THREE.SRGBColorSpace,
+        }}
+      >
+        {/* Three-Point Studio Lighting */}
+        {/* 1. Soft Key Light (Front-Left) */}
+        <directionalLight
+          position={[-4, 5, -4]}
+          intensity={1.35}
+          color="#fff9f0"
+          castShadow
+          shadow-mapSize={[1024, 1024]}
+          shadow-bias={-0.0004}
+        />
+        {/* 2. Strong Cool Rim Light (Behind-Right) */}
+        <directionalLight position={[4.5, 3.0, 4.5]} intensity={2.2} color="#8bb8ff" />
+        {/* 3. Low-Intensity Fill Light */}
+        <directionalLight position={[3.5, 1.8, -2.5]} intensity={0.4} color="#c9d6e6" />
+        <ambientLight intensity={0.22} />
+
+        {/* Low-Intensity Studio Environment Reflections */}
+        <Environment preset="studio" environmentIntensity={0.35} />
+
+        {/* Centered Hero Bike */}
+        <StudioBikeModel bikeId={bikeId} accentColor={accentColor} reducedMotion={reducedMotion} />
+
+        {/* Damped OrbitControls (auto-rotate pauses while dragging, no zoom/pan, never goes under floor) */}
+        <OrbitControls
+          ref={controlsRef}
+          target={[0, -0.02, 0]}
+          enableDamping
+          dampingFactor={0.06}
+          enableZoom={false}
+          enablePan={false}
+          minPolarAngle={Math.PI * 0.24}
+          maxPolarAngle={Math.PI * 0.47}
+          autoRotate={!reducedMotion && !isDragging}
+          autoRotateSpeed={0.9}
+          onStart={() => setIsDragging(true)}
+          onEnd={() => setIsDragging(false)}
+        />
+
+        {/* Soft Contact Shadows + Subtle Circular Floor Glow */}
+        <ContactShadows
+          position={[0, -0.77, 0]}
+          opacity={0.68}
+          scale={5.5}
+          blur={2.2}
+          far={2.0}
+          color="#000000"
+        />
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.778, 0]}>
+          <planeGeometry args={[4.4, 4.4]} />
+          <meshBasicMaterial map={floorGlowTex} transparent depthWrite={false} />
+        </mesh>
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.78, 0]} receiveShadow>
+          <circleGeometry args={[3.4, 64]} />
+          <meshStandardMaterial color="#0f1217" roughness={0.72} metalness={0.22} />
+        </mesh>
+      </Canvas>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Minimal Line Icons (No Emoji)                                     */
+/* ------------------------------------------------------------------ */
+
+function BrandMark() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true">
+      <polygon points="12 2 21 7 21 17 12 22 3 17 3 7" />
+      <path d="M9 8h4.5a2 2 0 0 1 0 4H9V8zm0 4h5a2 2 0 0 1 0 4H9v-4z" />
+    </svg>
+  );
+}
+
+function ChevronLeft() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="15 18 9 12 15 6" />
+    </svg>
+  );
+}
+
+function ChevronRight() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="9 18 15 12 9 6" />
+    </svg>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Main Start / Garage Screen                                        */
+/* ------------------------------------------------------------------ */
 
 export default function MainMenu({ selectedBike, setSelectedBike, onStartRace }) {
-  const [activeTab, setActiveTab] = useState('garage'); // 'garage' | 'stunts' | 'circuit' | 'rewards' | 'controls'
+  const [activeTab, setActiveTab] = useState('garage'); // 'garage' | 'track' | 'settings'
   const [isAudioReady, setIsAudioReady] = useState(false);
+  const [fps, setFps] = useState(60);
+  const [reducedMotion, setReducedMotion] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
 
-  const handleStart = () => {
+  // Listen to prefers-reduced-motion changes
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = (e) => setReducedMotion(e.matches);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+
+  // Lightweight FPS monitor for Settings panel
+  useEffect(() => {
+    if (activeTab !== 'settings') return;
+    let frames = 0;
+    let last = performance.now();
+    let rafId;
+    const tick = () => {
+      frames++;
+      const now = performance.now();
+      if (now - last >= 1000) {
+        setFps(Math.round((frames * 1000) / (now - last)));
+        frames = 0;
+        last = now;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [activeTab]);
+
+  const handleStart = useCallback(() => {
     engineAudio.init();
     if (onStartRace) onStartRace();
-  };
+  }, [onStartRace]);
+
+  const selectBikeByOffset = useCallback(
+    (offset) => {
+      const idx = BAJAJ_BIKES.findIndex((b) => b.id === selectedBike.id);
+      const nextIdx = (idx + offset + BAJAJ_BIKES.length) % BAJAJ_BIKES.length;
+      setSelectedBike(BAJAJ_BIKES[nextIdx]);
+      if (isAudioReady) {
+        engineAudio.updatePitch(0.6, true, false);
+        setTimeout(() => engineAudio.updatePitch(0.2, false, false), 350);
+      }
+    },
+    [selectedBike.id, setSelectedBike, isAudioReady]
+  );
+
+  // Keyboard navigation: Left/Right arrows switch bike, Enter starts race
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        selectBikeByOffset(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        selectBikeByOffset(1);
+      } else if (e.key === 'Enter') {
+        const tag = document.activeElement?.tagName;
+        if (tag !== 'BUTTON' && tag !== 'A') {
+          e.preventDefault();
+          handleStart();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectBikeByOffset, handleStart]);
 
   const handleRevEngine = () => {
     engineAudio.init();
@@ -18,7 +274,7 @@ export default function MainMenu({ selectedBike, setSelectedBike, onStartRace })
     engineAudio.updatePitch(0.85, true, false);
     setTimeout(() => {
       engineAudio.updatePitch(0.2, false, false);
-    }, 650);
+    }, 600);
   };
 
   const handleTestHorn = () => {
@@ -28,909 +284,210 @@ export default function MainMenu({ selectedBike, setSelectedBike, onStartRace })
   };
 
   return (
-    <div
-      style={{
-        position: 'absolute',
-        inset: 0,
-        zIndex: 50,
-        display: 'flex',
-        flexDirection: 'column',
-        justifyContent: 'space-between',
-        pointerEvents: 'auto',
-        background:
-          'radial-gradient(circle at 50% 35%, rgba(6, 10, 18, 0.42) 0%, rgba(4, 7, 13, 0.85) 70%, rgba(2, 3, 6, 0.96) 100%)',
-        color: '#ffffff',
-        fontFamily: "'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif",
-        padding: 'clamp(12px, 2.5vh, 26px)',
-        boxSizing: 'border-box',
-        overflowY: 'auto',
-      }}
-    >
-      {/* 1. TOP HEADER BAR: Festival Brand, Audio Controls & Navigation */}
-      <header
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: '12px',
-          paddingBottom: '14px',
-          borderBottom: '1px solid rgba(255, 255, 255, 0.12)',
-        }}
-      >
-        {/* Left: Brand Crest & Title */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-          <div
-            style={{
-              width: '48px',
-              height: '48px',
-              borderRadius: '12px',
-              background: 'linear-gradient(135deg, #e31c25 0%, #8a0c12 100%)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontSize: '26px',
-              boxShadow: '0 4px 22px rgba(227, 28, 37, 0.55), 0 0 12px rgba(227,28,37,0.3)',
-              border: '1.5px solid rgba(255,255,255,0.25)',
-            }}
-          >
-            🏍️
-          </div>
+    <div className="garage-root">
+      {/* 1. 3D STUDIO BIKE SHOWCASE */}
+      <StudioShowroomCanvas
+        bikeId={selectedBike.id}
+        accentColor={selectedBike.color}
+        reducedMotion={reducedMotion}
+      />
 
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <span
-                style={{
-                  fontSize: '11px',
-                  fontWeight: '900',
-                  letterSpacing: '2px',
-                  color: '#f7b500',
-                  textTransform: 'uppercase',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '4px',
-                }}
-              >
-                <span>🎉</span> बडा दशैँ २०८३ विशेष • KATHMANDU RING ROAD
-              </span>
-              <span
-                style={{
-                  fontSize: '9px',
-                  background: 'linear-gradient(90deg, #e31c25, #ff4d4d)',
-                  color: '#ffffff',
-                  padding: '2px 8px',
-                  borderRadius: '12px',
-                  fontWeight: '800',
-                  letterSpacing: '1px',
-                }}
-              >
-                60 FPS 3D
-              </span>
+      {/* Faint Screen-Corner Vignette */}
+      <div className="garage-vignette" aria-hidden="true" />
+
+      {/* 2. FOREGROUND UI LAYER */}
+      <div className="garage-ui-layer">
+        {/* TOP HEADER: Small Logo + Title (Left), 3 Nav Items (Right) */}
+        <header className="garage-header">
+          <div className="garage-brand">
+            <div className="garage-logo">
+              <BrandMark />
             </div>
-            <h1
-              style={{
-                margin: '2px 0 0 0',
-                fontSize: 'clamp(22px, 3.8vw, 32px)',
-                fontWeight: '900',
-                fontStyle: 'italic',
-                letterSpacing: '0.8px',
-                color: '#ffffff',
-                lineHeight: 1.1,
-                textShadow: '0 2px 10px rgba(0,0,0,0.8)',
-              }}
-            >
-              BAJAJ <span style={{ color: '#e31c25' }}>DASHAIN</span> RACING
-            </h1>
-          </div>
-        </div>
-
-        {/* Right: Sound Preview & Tab Switchers */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-          {/* Quick Sound Buttons */}
-          <div style={{ display: 'flex', gap: '6px' }}>
-            <button
-              onClick={handleRevEngine}
-              title="Test Engine Audio"
-              style={{
-                background: 'rgba(255,255,255,0.08)',
-                border: '1px solid rgba(255,255,255,0.18)',
-                color: '#00e5ff',
-                borderRadius: '8px',
-                padding: '6px 10px',
-                fontSize: '11px',
-                fontWeight: '700',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '4px',
-                transition: 'all 0.15s ease',
-              }}
-            >
-              <span>🔊</span> REV
-            </button>
-            <button
-              onClick={handleTestHorn}
-              title="Test Nepali Highway Horn"
-              style={{
-                background: 'rgba(255,255,255,0.08)',
-                border: '1px solid rgba(255,255,255,0.18)',
-                color: '#f7b500',
-                borderRadius: '8px',
-                padding: '6px 10px',
-                fontSize: '11px',
-                fontWeight: '700',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '4px',
-                transition: 'all 0.15s ease',
-              }}
-            >
-              <span>📢</span> HORN
-            </button>
+            <div>
+              <h1 className="garage-title">Bajaj Dashain Racing</h1>
+              <div className="garage-subtitle">Kathmandu Ring Road</div>
+            </div>
           </div>
 
-          {/* Navigation Tabs */}
-          <nav
-            style={{
-              display: 'flex',
-              gap: '4px',
-              background: 'rgba(10, 14, 22, 0.75)',
-              padding: '4px',
-              borderRadius: '10px',
-              border: '1px solid rgba(255,255,255,0.1)',
-            }}
-          >
+          <nav className="garage-nav" aria-label="Menu sections">
             {[
-              { id: 'garage', label: 'GARAGE 🏍️' },
-              { id: 'stunts', label: 'STUNTS 🦅' },
-              { id: 'circuit', label: 'CIRCUIT 🗺️' },
-              { id: 'rewards', label: 'REWARDS 🎁' },
-              { id: 'controls', label: 'CONTROLS 🎮' },
+              { id: 'garage', label: 'Garage' },
+              { id: 'track', label: 'Track' },
+              { id: 'settings', label: 'Settings' },
             ].map((tab) => (
               <button
                 key={tab.id}
+                type="button"
                 onClick={() => setActiveTab(tab.id)}
-                style={{
-                  padding: '8px 12px',
-                  fontSize: '11px',
-                  fontWeight: '800',
-                  letterSpacing: '0.8px',
-                  border: 'none',
-                  borderRadius: '7px',
-                  cursor: 'pointer',
-                  background:
-                    activeTab === tab.id
-                      ? 'linear-gradient(135deg, #e31c25 0%, #b8141c 100%)'
-                      : 'transparent',
-                  color: activeTab === tab.id ? '#ffffff' : '#aaaaaa',
-                  transition: 'all 0.15s ease',
-                  boxShadow: activeTab === tab.id ? '0 2px 10px rgba(227,28,37,0.5)' : 'none',
-                }}
+                className={`garage-btn garage-tab ${activeTab === tab.id ? 'is-active' : ''}`}
+                aria-pressed={activeTab === tab.id}
               >
                 {tab.label}
               </button>
             ))}
           </nav>
-        </div>
-      </header>
+        </header>
 
-      {/* 2. CENTER CONTENT BODY (Translucent Overlays revealing 3D Showroom in Background) */}
-      <main
-        style={{
-          flex: 1,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          padding: '16px 0',
-        }}
-      >
-        {/* TAB 1: 3D GARAGE & MACHINE SELECTOR */}
-        {activeTab === 'garage' && (
-          <div
-            style={{
-              width: '100%',
-              maxWidth: '980px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '16px',
-            }}
-          >
-            {/* Top Bike Selector Cards */}
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))',
-                gap: '14px',
-              }}
-            >
-              {BAJAJ_BIKES.map((bike) => {
-                const isSelected = selectedBike.id === bike.id;
-                return (
-                  <div
-                    key={bike.id}
-                    onClick={() => {
-                      setSelectedBike(bike);
-                      if (isAudioReady) {
-                        engineAudio.updatePitch(0.6, true, false);
-                        setTimeout(() => engineAudio.updatePitch(0.2, false, false), 400);
-                      }
-                    }}
-                    style={{
-                      background: isSelected
-                        ? 'linear-gradient(135deg, rgba(28, 35, 48, 0.92) 0%, rgba(15, 20, 30, 0.92) 100%)'
-                        : 'rgba(12, 16, 24, 0.72)',
-                      backdropFilter: 'blur(12px)',
-                      border: isSelected ? `2.5px solid ${bike.color}` : '1px solid rgba(255,255,255,0.1)',
-                      borderRadius: '14px',
-                      padding: '16px',
-                      cursor: 'pointer',
-                      transition: 'all 0.2s cubic-bezier(0.2, 0.9, 0.3, 1)',
-                      transform: isSelected ? 'translateY(-4px)' : 'none',
-                      boxShadow: isSelected
-                        ? `0 12px 35px rgba(0,0,0,0.7), 0 0 25px ${bike.color}45`
-                        : '0 4px 15px rgba(0,0,0,0.4)',
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        marginBottom: '8px',
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontSize: '10px',
-                          fontWeight: '900',
-                          padding: '3px 8px',
-                          borderRadius: '6px',
-                          background: isSelected ? bike.color : 'rgba(255,255,255,0.1)',
-                          color: '#ffffff',
-                          letterSpacing: '1px',
-                        }}
-                      >
-                        {bike.badge}
-                      </span>
-                      <div
-                        style={{
-                          width: '14px',
-                          height: '14px',
-                          borderRadius: '50%',
-                          background: bike.color,
-                          boxShadow: `0 0 12px ${bike.color}`,
-                        }}
-                      />
-                    </div>
-
-                    <h3 style={{ margin: '0 0 2px 0', fontSize: '19px', fontWeight: '900', color: '#ffffff' }}>
-                      {bike.name}
-                    </h3>
-                    <div style={{ fontSize: '12px', color: '#f7b500', fontWeight: '700', marginBottom: '6px' }}>
-                      {bike.nepali}
-                    </div>
-                    <p style={{ margin: '0 0 12px 0', fontSize: '11px', color: '#aaa', fontStyle: 'italic', minHeight: '30px' }}>
-                      {bike.tagline}
-                    </p>
-
-                    {/* Stat Pills */}
-                    <div style={{ display: 'flex', gap: '8px', fontSize: '11px' }}>
-                      <div
-                        style={{
-                          flex: 1,
-                          background: 'rgba(255,255,255,0.06)',
-                          padding: '6px',
-                          borderRadius: '6px',
-                          textAlign: 'center',
-                        }}
-                      >
-                        <span style={{ fontSize: '9px', color: '#888', display: 'block' }}>TOP SPEED</span>
-                        <strong style={{ color: '#00e5ff' }}>{Math.round(bike.topSpeed * 2.35)} km/h</strong>
-                      </div>
-                      <div
-                        style={{
-                          flex: 1,
-                          background: 'rgba(255,255,255,0.06)',
-                          padding: '6px',
-                          borderRadius: '6px',
-                          textAlign: 'center',
-                        }}
-                      >
-                        <span style={{ fontSize: '9px', color: '#888', display: 'block' }}>NITRO BURST</span>
-                        <strong style={{ color: '#f7b500' }}>{Math.round(bike.nitroTopSpeed * 2.35)} km/h</strong>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Selected Machine Full Spec & 3D Turntable Callout */}
-            <div
-              style={{
-                background: 'rgba(10, 14, 22, 0.82)',
-                backdropFilter: 'blur(16px)',
-                border: '1px solid rgba(255,255,255,0.14)',
-                borderRadius: '16px',
-                padding: '20px 24px',
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
-                gap: '20px',
-                boxShadow: '0 10px 40px rgba(0,0,0,0.6)',
-              }}
-            >
+        {/* MIDDLE CONTENT: Left Info Block (Garage) OR Secondary Tab Panel */}
+        <main className="garage-middle">
+          {activeTab === 'garage' && (
+            <section className="garage-info-block" aria-label="Selected motorcycle specifications">
               <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
-                  <span style={{ fontSize: '10px', color: '#f7b500', fontWeight: '900', letterSpacing: '2px' }}>
-                    SELECTED MACHINE
-                  </span>
-                  <span style={{ fontSize: '10px', color: '#00e5ff' }}>
-                    ● 360° LIVE 3D PREVIEW IN BACKGROUND
-                  </span>
+                <h2 className="garage-bike-name">{selectedBike.name}</h2>
+                <div className="garage-bike-meta">
+                  {selectedBike.nepali} &middot; {selectedBike.badge}
                 </div>
-                <h2 style={{ margin: '0 0 6px 0', fontSize: '26px', fontWeight: '900', color: '#ffffff' }}>
-                  {selectedBike.name}
-                </h2>
-                <p style={{ margin: '0 0 14px 0', fontSize: '13px', color: '#cbd5e1', lineHeight: 1.5 }}>
-                  {selectedBike.description}
-                </p>
+              </div>
 
-                <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-                  <span style={{ fontSize: '12px', color: '#888' }}>Rider Gear Livery:</span>
+              <div className="garage-stats">
+                {[
+                  { label: 'Speed', value: selectedBike.stats.speed },
+                  { label: 'Acceleration', value: selectedBike.stats.accel },
+                  { label: 'Handling', value: selectedBike.stats.handling },
+                ].map((stat) => (
+                  <div key={stat.label} className="garage-stat-row">
+                    <div className="garage-stat-label">
+                      <span>{stat.label}</span>
+                      <span className="garage-stat-value">{stat.value}</span>
+                    </div>
+                    <div className="garage-stat-track">
+                      <div className="garage-stat-fill" style={{ width: `${stat.value}%` }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {activeTab === 'track' && (
+            <section className="garage-panel" aria-label="Kathmandu Ring Road Track">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+                <h2 className="garage-bike-name" style={{ fontSize: '22px' }}>Ring Road Circuit</h2>
+                <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>12 Sectors</span>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                {CHECKPOINTS.map((cp, i) => (
                   <div
+                    key={cp.id}
                     style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                      background: 'rgba(255,255,255,0.08)',
-                      padding: '4px 10px',
-                      borderRadius: '6px',
-                      fontSize: '11px',
+                      padding: '8px 10px',
+                      borderRadius: 'var(--radius)',
+                      border: '1px solid var(--border)',
+                      background: 'rgba(255,255,255,0.03)',
                     }}
                   >
-                    <span
-                      style={{
-                        width: '10px',
-                        height: '10px',
-                        borderRadius: '50%',
-                        background: selectedBike.color,
-                        boxShadow: `0 0 8px ${selectedBike.color}`,
-                      }}
-                    />
-                    <span style={{ fontWeight: '700', color: '#fff' }}>Bajaj Racing Leathers</span>
+                    <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                      {i + 1}. {cp.name}
+                    </div>
+                    <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                      {cp.nepali}
+                    </div>
                   </div>
-                </div>
+                ))}
               </div>
+            </section>
+          )}
 
-              {/* Dynamic Animated Performance Bars */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', justifyContent: 'center' }}>
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontWeight: '800', marginBottom: '4px' }}>
-                    <span style={{ color: '#aaa' }}>TOP SPEED</span>
-                    <span style={{ color: '#00e5ff' }}>{selectedBike.stats.speed} / 100</span>
-                  </div>
-                  <div style={{ width: '100%', height: '8px', background: 'rgba(255,255,255,0.08)', borderRadius: '4px', overflow: 'hidden' }}>
-                    <div
-                      style={{
-                        width: `${selectedBike.stats.speed}%`,
-                        height: '100%',
-                        background: 'linear-gradient(90deg, #0099ff 0%, #00e5ff 100%)',
-                        boxShadow: '0 0 10px #00e5ff',
-                        borderRadius: '4px',
-                        transition: 'width 0.4s ease',
-                      }}
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontWeight: '800', marginBottom: '4px' }}>
-                    <span style={{ color: '#aaa' }}>ACCELERATION & TORQUE</span>
-                    <span style={{ color: '#f7b500' }}>{selectedBike.stats.accel} / 100</span>
-                  </div>
-                  <div style={{ width: '100%', height: '8px', background: 'rgba(255,255,255,0.08)', borderRadius: '4px', overflow: 'hidden' }}>
-                    <div
-                      style={{
-                        width: `${selectedBike.stats.accel}%`,
-                        height: '100%',
-                        background: 'linear-gradient(90deg, #ff9500 0%, #f7b500 100%)',
-                        boxShadow: '0 0 10px #f7b500',
-                        borderRadius: '4px',
-                        transition: 'width 0.4s ease',
-                      }}
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontWeight: '800', marginBottom: '4px' }}>
-                    <span style={{ color: '#aaa' }}>CORNERING & STUNT AGILITY</span>
-                    <span style={{ color: '#34c759' }}>{selectedBike.stats.handling} / 100</span>
-                  </div>
-                  <div style={{ width: '100%', height: '8px', background: 'rgba(255,255,255,0.08)', borderRadius: '4px', overflow: 'hidden' }}>
-                    <div
-                      style={{
-                        width: `${selectedBike.stats.handling}%`,
-                        height: '100%',
-                        background: 'linear-gradient(90deg, #28a745 0%, #34c759 100%)',
-                        boxShadow: '0 0 10px #34c759',
-                        borderRadius: '4px',
-                        transition: 'width 0.4s ease',
-                      }}
-                    />
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* TAB 2: ROBLOX STUNTS & SPECIAL FEATURES */}
-        {activeTab === 'stunts' && (
-          <div
-            style={{
-              width: '100%',
-              maxWidth: '920px',
-              background: 'rgba(10, 14, 22, 0.88)',
-              backdropFilter: 'blur(16px)',
-              border: '1px solid rgba(255,255,255,0.14)',
-              borderRadius: '16px',
-              padding: '24px',
-              boxShadow: '0 10px 40px rgba(0,0,0,0.6)',
-            }}
-          >
-            <div style={{ textAlign: 'center', marginBottom: '20px' }}>
-              <span style={{ fontSize: '11px', color: '#f7b500', fontWeight: '900', letterSpacing: '2px' }}>
-                ROBLOX ARCADE SUITE
-              </span>
-              <h2 style={{ margin: '4px 0 6px 0', fontSize: '28px', fontWeight: '900' }}>
-                Stunts, Mega-Ramps & Highway Physics
-              </h2>
-              <p style={{ margin: 0, fontSize: '13px', color: '#aaa' }}>
-                Experience full vertical airtime, wheelies with sparks, dynamic traffic weaving, and slipstream drafting.
-              </p>
-            </div>
-
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
-                gap: '14px',
-              }}
-            >
-              {[
-                {
-                  icon: '🦅',
-                  title: 'Vertical Airtime Mega-Ramps',
-                  desc: '8 high-angle launch ramps catapult your bike high above traffic into mid-air with true gravity arc, suspension landing bounce, and floating Neon Golden Rings (+1,000 pts)!',
-                  color: '#00e5ff',
-                },
-                {
-                  icon: '🔥',
-                  title: 'The Wheelie Mechanic',
-                  desc: 'Hold Space / Shift (or 🚀 WHEEL button) to pitch the front wheel up, balance on the rear tire, scrape footpegs with asphalt sparks, and earn continuous combo multipliers!',
-                  color: '#ff007f',
-                },
-                {
-                  icon: '🚌',
-                  title: 'Dynamic Highway Traffic',
-                  desc: 'Weave tightly between 14 moving Kathmandu vehicles: Sajha Yatayat green city buses, white HiAce microbuses, and red city taxis cruising along the 8 lanes.',
-                  color: '#34c759',
-                },
-                {
-                  icon: '💨',
-                  title: 'Slipstream Turbo Drafting',
-                  desc: 'Riding within 12m directly behind traffic catches their wind tunnel vortex. Hold draft for 1.5s to trigger an explosive +22 km/h supersonic boost!',
-                  color: '#f7b500',
-                },
-                {
-                  icon: '📢',
-                  title: 'Nepali Highway Musical Horn',
-                  desc: 'Press H (or 📢 button) to sound the classic dual-tone musical fanfare horn. Nearby highway traffic vehicles flash their hazard lights when honked at!',
-                  color: '#ff9500',
-                },
-                {
-                  icon: '⚡',
-                  title: 'Anime Speed Lines & VFX',
-                  desc: 'Exceeding 75 km/h triggers dynamic radial wind streaks, camera FOV expansion (up to 82°), chassis neon underglow, and puffy tire skid smoke.',
-                  color: '#b026ff',
-                },
-              ].map((feat) => (
-                <div
-                  key={feat.title}
+          {activeTab === 'settings' && (
+            <section className="garage-panel" aria-label="Audio, Controls and Performance">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h2 className="garage-bike-name" style={{ fontSize: '22px' }}>Settings</h2>
+                <span
                   style={{
-                    background: 'rgba(255,255,255,0.04)',
-                    border: `1px solid ${feat.color}40`,
-                    borderRadius: '12px',
-                    padding: '16px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '8px',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    color: 'var(--text-secondary)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 'var(--radius)',
+                    padding: '4px 10px',
+                    fontVariantNumeric: 'tabular-nums',
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                    <span style={{ fontSize: '26px' }}>{feat.icon}</span>
-                    <h3 style={{ margin: 0, fontSize: '15px', fontWeight: '800', color: feat.color }}>
-                      {feat.title}
-                    </h3>
-                  </div>
-                  <p style={{ margin: 0, fontSize: '12px', color: '#cbd5e1', lineHeight: 1.5 }}>{feat.desc}</p>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* TAB 3: KATHMANDU RING ROAD CIRCUIT GUIDE */}
-        {activeTab === 'circuit' && (
-          <div
-            style={{
-              width: '100%',
-              maxWidth: '880px',
-              background: 'rgba(10, 14, 22, 0.88)',
-              backdropFilter: 'blur(16px)',
-              border: '1px solid rgba(255,255,255,0.14)',
-              borderRadius: '16px',
-              padding: '24px',
-              boxShadow: '0 10px 40px rgba(0,0,0,0.6)',
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '10px' }}>
-              <div>
-                <span style={{ fontSize: '11px', color: '#f7b500', fontWeight: '900', letterSpacing: '2px' }}>
-                  GRAND PRIX TRACK
+                  {fps} FPS
                 </span>
-                <h2 style={{ margin: '2px 0 0 0', fontSize: '26px', fontWeight: '900' }}>
-                  Kathmandu Ring Road (काठमाडौँ चक्रपथ)
-                </h2>
               </div>
+
               <div style={{ display: 'flex', gap: '8px' }}>
-                <span style={{ background: 'rgba(255,255,255,0.08)', padding: '6px 12px', borderRadius: '8px', fontSize: '12px' }}>
-                  🛣️ <strong>3,300m</strong> Spline
-                </span>
-                <span style={{ background: 'rgba(255,255,255,0.08)', padding: '6px 12px', borderRadius: '8px', fontSize: '12px' }}>
-                  ⛰️ <strong>-6m to +16m</strong> Elevation
-                </span>
-                <span style={{ background: 'rgba(255,255,255,0.08)', padding: '6px 12px', borderRadius: '8px', fontSize: '12px' }}>
-                  🏁 <strong>12</strong> Checkpoints
-                </span>
+                <button type="button" onClick={handleRevEngine} className="garage-btn garage-btn-secondary">
+                  Rev Engine
+                </button>
+                <button type="button" onClick={handleTestHorn} className="garage-btn garage-btn-secondary">
+                  Test Horn
+                </button>
               </div>
-            </div>
 
-            <p style={{ fontSize: '13px', color: '#cbd5e1', lineHeight: 1.6, marginBottom: '18px' }}>
-              Experience the full 3D roller-coaster circuit surrounding Kathmandu Valley: race across the 8-lane expressway, dive into the subterranean Kalanki Underpass (-6m), scale the Swayambhu hill crest (+16m), weave through the high-rise Roblox city of Gongabu, and fly down the Airport runway straight.
-            </p>
+              <div style={{ borderTop: '1px solid var(--border)', paddingTop: '12px' }}>
+                <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px' }}>
+                  Controls
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', fontSize: '12px' }}>
+                  <div style={{ color: 'var(--text-secondary)' }}>Throttle / Brake</div>
+                  <div style={{ color: 'var(--text-primary)', fontWeight: 600 }}>W / S or Up / Down</div>
+                  <div style={{ color: 'var(--text-secondary)' }}>Steer</div>
+                  <div style={{ color: 'var(--text-primary)', fontWeight: 600 }}>A / D or Left / Right</div>
+                  <div style={{ color: 'var(--text-secondary)' }}>Wheelie</div>
+                  <div style={{ color: 'var(--text-primary)', fontWeight: 600 }}>Space or Shift</div>
+                  <div style={{ color: 'var(--text-secondary)' }}>Horn / Camera</div>
+                  <div style={{ color: 'var(--text-primary)', fontWeight: 600 }}>H / C</div>
+                  <div style={{ color: 'var(--text-secondary)' }}>Physics Tuner</div>
+                  <div style={{ color: 'var(--text-primary)', fontWeight: 600 }}>F1 or ~</div>
+                </div>
+              </div>
+            </section>
+          )}
+        </main>
 
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))',
-                gap: '10px',
-                maxHeight: '280px',
-                overflowY: 'auto',
-                paddingRight: '6px',
-              }}
+        {/* BOTTOM BAR: Compact Bike Selector Chips + Arrows (Left) & Primary START RACE (Right) */}
+        <footer className="garage-footer">
+          <div className="garage-selector" role="group" aria-label="Select motorcycle">
+            <button
+              type="button"
+              className="garage-btn garage-btn-ghost"
+              style={{ padding: '6px 8px' }}
+              onClick={() => selectBikeByOffset(-1)}
+              aria-label="Previous motorcycle"
             >
-              {CHECKPOINTS.map((cp, idx) => (
-                <div
-                  key={cp.name}
-                  style={{
-                    background: 'rgba(255,255,255,0.04)',
-                    border: '1px solid rgba(255,255,255,0.08)',
-                    borderRadius: '10px',
-                    padding: '10px 12px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '10px',
+              <ChevronLeft />
+            </button>
+
+            {BAJAJ_BIKES.map((bike) => {
+              const isSelected = selectedBike.id === bike.id;
+              return (
+                <button
+                  key={bike.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedBike(bike);
+                    if (isAudioReady) {
+                      engineAudio.updatePitch(0.6, true, false);
+                      setTimeout(() => engineAudio.updatePitch(0.2, false, false), 350);
+                    }
                   }}
+                  className={`garage-chip ${isSelected ? 'is-selected' : ''}`}
+                  aria-pressed={isSelected}
                 >
-                  <div
-                    style={{
-                      width: '28px',
-                      height: '28px',
-                      borderRadius: '6px',
-                      background: '#e31c25',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      fontSize: '11px',
-                      fontWeight: '800',
-                      color: '#fff',
-                    }}
-                  >
-                    {idx + 1}
-                  </div>
-                  <div>
-                    <div style={{ fontSize: '13px', fontWeight: '800', color: '#ffffff' }}>
-                      {cp.nepali} • {cp.name}
-                    </div>
-                    <div style={{ fontSize: '11px', color: '#f7b500' }}>{cp.desc || cp.landmark}</div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+                  <span className="garage-swatch" style={{ backgroundColor: bike.color }} />
+                  <span>{bike.name.replace('Bajaj ', '')}</span>
+                </button>
+              );
+            })}
 
-        {/* TAB 4: DASHAIN REWARDS PREVIEW */}
-        {activeTab === 'rewards' && (
-          <div
-            style={{
-              width: '100%',
-              maxWidth: '860px',
-              background: 'rgba(10, 14, 22, 0.88)',
-              backdropFilter: 'blur(16px)',
-              border: '1px solid rgba(255,255,255,0.14)',
-              borderRadius: '16px',
-              padding: '24px',
-              boxShadow: '0 10px 40px rgba(0,0,0,0.6)',
-            }}
-          >
-            <div style={{ textAlign: 'center', marginBottom: '20px' }}>
-              <span style={{ fontSize: '11px', color: '#f7b500', fontWeight: '900', letterSpacing: '2px' }}>
-                OFFICIAL DASHAIN FESTIVAL PRIZES
-              </span>
-              <h2 style={{ margin: '4px 0 6px 0', fontSize: '28px', fontWeight: '900' }}>
-                Race & Win Official Bajaj Vouchers
-              </h2>
-              <p style={{ margin: 0, fontSize: '13px', color: '#aaa' }}>
-                Rack up points by clearing Neon Rings, holding high-speed wheelies, and dodging highway traffic to claim redeemable vouchers at Bajaj Nepal!
-              </p>
-            </div>
-
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))',
-                gap: '14px',
-              }}
+            <button
+              type="button"
+              className="garage-btn garage-btn-ghost"
+              style={{ padding: '6px 8px' }}
+              onClick={() => selectBikeByOffset(1)}
+              aria-label="Next motorcycle"
             >
-              {[
-                {
-                  tier: 'TIER 1 (10,000+ PTS)',
-                  title: 'Bajaj Racing Merchandise',
-                  nepali: 'प्रिमियम ज्याकेट / हेल्मेट',
-                  desc: 'Exclusive Bajaj Racing riding leathers, gloves, or full-face DOT helmet voucher.',
-                  badge: 'LEGENDARY',
-                  color: '#e31c25',
-                },
-                {
-                  tier: 'TIER 2 (7,000+ PTS)',
-                  title: '20% Service Voucher',
-                  nepali: '२०% सर्भिस भौचर',
-                  desc: 'Official 20% discount on labor & genuine parts at any authorized Bajaj service center.',
-                  badge: 'GOLD',
-                  color: '#f7b500',
-                },
-                {
-                  tier: 'TIER 3 (4,000+ PTS)',
-                  title: 'Official Keyring & Goodies',
-                  nepali: 'बजाज कि-रिङ',
-                  desc: 'Custom engraved Bajaj metallic keychain and commemorative Dashain stickers.',
-                  badge: 'SILVER',
-                  color: '#00e5ff',
-                },
-              ].map((reward) => (
-                <div
-                  key={reward.tier}
-                  style={{
-                    background: 'rgba(255,255,255,0.04)',
-                    border: `1.5px solid ${reward.color}45`,
-                    borderRadius: '12px',
-                    padding: '18px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    justifyContent: 'space-between',
-                  }}
-                >
-                  <div>
-                    <span
-                      style={{
-                        fontSize: '9px',
-                        fontWeight: '900',
-                        color: reward.color,
-                        letterSpacing: '1px',
-                        display: 'block',
-                        marginBottom: '6px',
-                      }}
-                    >
-                      {reward.tier}
-                    </span>
-                    <h3 style={{ margin: '0 0 2px 0', fontSize: '17px', fontWeight: '800' }}>{reward.title}</h3>
-                    <div style={{ fontSize: '12px', color: '#f7b500', marginBottom: '8px' }}>{reward.nepali}</div>
-                    <p style={{ margin: 0, fontSize: '12px', color: '#cbd5e1', lineHeight: 1.4 }}>{reward.desc}</p>
-                  </div>
-                  <div
-                    style={{
-                      marginTop: '16px',
-                      fontSize: '10px',
-                      fontWeight: '800',
-                      color: reward.color,
-                      textAlign: 'center',
-                      background: `${reward.color}15`,
-                      padding: '6px',
-                      borderRadius: '6px',
-                    }}
-                  >
-                    REDEEMABLE AT BAJAJ NEPAL
-                  </div>
-                </div>
-              ))}
-            </div>
+              <ChevronRight />
+            </button>
           </div>
-        )}
 
-        {/* TAB 5: CONTROLS & CAMERA MATRIX */}
-        {activeTab === 'controls' && (
-          <div
-            style={{
-              width: '100%',
-              maxWidth: '820px',
-              background: 'rgba(10, 14, 22, 0.88)',
-              backdropFilter: 'blur(16px)',
-              border: '1px solid rgba(255,255,255,0.14)',
-              borderRadius: '16px',
-              padding: '24px',
-              boxShadow: '0 10px 40px rgba(0,0,0,0.6)',
-            }}
-          >
-            <div style={{ textAlign: 'center', marginBottom: '18px' }}>
-              <span style={{ fontSize: '11px', color: '#f7b500', fontWeight: '900', letterSpacing: '2px' }}>
-                HOW TO PLAY
-              </span>
-              <h2 style={{ margin: '2px 0', fontSize: '26px', fontWeight: '900' }}>Rider Controls & Stunts</h2>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '18px' }}>
-              {/* Keyboard */}
-              <div style={{ background: 'rgba(255,255,255,0.04)', padding: '16px', borderRadius: '12px' }}>
-                <h4 style={{ margin: '0 0 10px 0', color: '#f7b500', fontSize: '14px', fontWeight: '800' }}>⌨️ KEYBOARD</h4>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '12px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#aaa' }}>Accelerate / Throttle</span>
-                    <strong style={{ color: '#34c759' }}>W / Up Arrow</strong>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#aaa' }}>Brake / Decel</span>
-                    <strong style={{ color: '#ff3b30' }}>S / Down Arrow</strong>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#aaa' }}>Steer Left / Right</span>
-                    <strong style={{ color: '#00e5ff' }}>A / D / Left / Right</strong>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#aaa' }}>Pop Wheelie</span>
-                    <strong style={{ color: '#ff007f' }}>Space / Shift</strong>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#aaa' }}>Nepali Horn</span>
-                    <strong style={{ color: '#f7b500' }}>H Key</strong>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#aaa' }}>Camera View</span>
-                    <strong style={{ color: '#00e5ff' }}>C (Chase / Close / Far)</strong>
-                  </div>
-                </div>
-              </div>
-
-              {/* Mobile Touch */}
-              <div style={{ background: 'rgba(255,255,255,0.04)', padding: '16px', borderRadius: '12px' }}>
-                <h4 style={{ margin: '0 0 10px 0', color: '#f7b500', fontSize: '14px', fontWeight: '800' }}>📱 TOUCH CONTROLS</h4>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '12px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#aaa' }}>Steering (Left Hand)</span>
-                    <strong style={{ color: '#00e5ff' }}>◀ Steer Left • Right ▶</strong>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#aaa' }}>Green Pedal</span>
-                    <strong style={{ color: '#34c759' }}>GAS (Hold Throttle)</strong>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#aaa' }}>Red Pedal</span>
-                    <strong style={{ color: '#ff3b30' }}>BRK (Hard Brake)</strong>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#aaa' }}>Pink Rocket Button</span>
-                    <strong style={{ color: '#ff007f' }}>🚀 WHEEL (Hold Wheelie)</strong>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#aaa' }}>Yellow Megaphone</span>
-                    <strong style={{ color: '#f7b500' }}>📢 HORN (Honk Traffic)</strong>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#aaa' }}>Top Right Pill</span>
-                    <strong style={{ color: '#00e5ff' }}>Tap Camera Mode</strong>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div
-              style={{
-                background: 'rgba(247, 181, 0, 0.1)',
-                border: '1px solid rgba(247, 181, 0, 0.3)',
-                borderRadius: '8px',
-                padding: '10px 14px',
-                fontSize: '12px',
-                color: '#f7b500',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-              }}
-            >
-              <span>⚡</span>
-              <span>
-                <strong>PRO TIP:</strong> Hit the <strong>Mega-Ramps</strong> at 100+ km/h to jump through the mid-air <strong>Neon Rings</strong> for huge combo multipliers!
-              </span>
-            </div>
-          </div>
-        )}
-      </main>
-
-      {/* 3. FOOTER BAR: Ready Machine Status & Giant Action Button */}
-      <footer
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: '12px',
-          paddingTop: '14px',
-          borderTop: '1px solid rgba(255, 255, 255, 0.12)',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-          <div
-            style={{
-              padding: '6px 14px',
-              borderRadius: '8px',
-              background: 'rgba(255,255,255,0.06)',
-              fontSize: '12px',
-              color: '#ccc',
-              border: '1px solid rgba(255,255,255,0.08)',
-            }}
-          >
-            Selected: <strong style={{ color: '#fff' }}>{selectedBike.name}</strong> •{' '}
-            <span style={{ color: selectedBike.color, fontWeight: '700' }}>{selectedBike.badge}</span>
-          </div>
-          <span style={{ fontSize: '11px', color: '#888' }}>
-            Tip: Press <strong>Space</strong> in race to pop wheelies!
-          </span>
-        </div>
-
-        <button
-          onClick={handleStart}
-          style={{
-            padding: '16px 48px',
-            fontSize: '19px',
-            fontWeight: '900',
-            letterSpacing: '2px',
-            textTransform: 'uppercase',
-            background: 'linear-gradient(135deg, #f7b500 0%, #ff8800 100%)',
-            color: '#0a0d12',
-            border: 'none',
-            borderRadius: '12px',
-            cursor: 'pointer',
-            boxShadow: '0 8px 30px rgba(247, 181, 0, 0.55), 0 0 15px rgba(255, 136, 0, 0.4)',
-            transition: 'all 0.18s ease',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '12px',
-          }}
-          onMouseEnter={(e) => {
-            e.currentTarget.style.transform = 'translateY(-2px) scale(1.02)';
-            e.currentTarget.style.boxShadow = '0 12px 35px rgba(247, 181, 0, 0.7)';
-          }}
-          onMouseLeave={(e) => {
-            e.currentTarget.style.transform = 'none';
-            e.currentTarget.style.boxShadow = '0 8px 30px rgba(247, 181, 0, 0.55), 0 0 15px rgba(255, 136, 0, 0.4)';
-          }}
-        >
-          <span>START CHALLENGE</span>
-          <span style={{ fontSize: '22px' }}>🏁</span>
-        </button>
-      </footer>
+          <button type="button" onClick={handleStart} className="garage-btn garage-btn-primary">
+            Start Race
+          </button>
+        </footer>
+      </div>
     </div>
   );
 }

@@ -1,10 +1,8 @@
 /**
- * Professional Web Audio System for Bajaj Motorcycle Racing
- * - RPM-based pitch & volume layers (idle, mid-range torque, high RPM redline, rev-limiter stutter)
- * - Gear shift exhaust pop & quick-shifter backfire
- * - Wind roar audio scaling quadratically with speed
- * - Tire squeal & gravel slide audio on tire slip
- * - Horn, collision impacts, coin pick-ups, and passing traffic doppler
+ * Web Audio System for Bajaj Motorcycle Racing
+ * - Separate SFX & Music gain buses under masterGain (volume + mute + pause/resume)
+ * - Smoothed RPM-based engine pitch & volume with no sudden jumps between gears
+ * - Gear shift exhaust pops, speed-scaled wind roar, collision, coin, horn & synth music
  */
 export class AudioManager {
   constructor() {
@@ -14,10 +12,17 @@ export class AudioManager {
     this.noiseNode = null;
     this.windGain = null;
     this.engineGain = null;
+    this.masterGain = null;
+    this.sfxGain = null;
+    this.musicGain = null;
     this.filter = null;
     this.initialized = false;
     this.currentGear = 1;
     this.isMuted = false;
+    this.sfxVolume = 0.8;
+    this.musicVolume = 0.5;
+    this.musicInterval = null;
+    this.musicStep = 0;
   }
 
   init() {
@@ -25,6 +30,18 @@ export class AudioManager {
     const AudioContext = window.AudioContext || window.webkitAudioContext;
     if (!AudioContext) return;
     this.ctx = new AudioContext();
+
+    this.masterGain = this.ctx.createGain();
+    this.masterGain.gain.value = this.isMuted ? 0 : 1;
+    this.masterGain.connect(this.ctx.destination);
+
+    this.sfxGain = this.ctx.createGain();
+    this.sfxGain.gain.value = this.sfxVolume;
+    this.sfxGain.connect(this.masterGain);
+
+    this.musicGain = this.ctx.createGain();
+    this.musicGain.gain.value = this.musicVolume;
+    this.musicGain.connect(this.masterGain);
 
     // Primary Engine Oscillator (Sawtooth wave for aggressive single-cylinder rumble)
     this.osc = this.ctx.createOscillator();
@@ -38,21 +55,21 @@ export class AudioManager {
     this.filter = this.ctx.createBiquadFilter();
     this.filter.type = 'lowpass';
     this.filter.frequency.value = 540;
-    this.filter.Q.value = 2.4;
+    this.filter.Q.value = 2.2;
 
-    // Master Engine Gain
+    // Master Engine Gain (routed through sfxGain)
     this.engineGain = this.ctx.createGain();
-    this.engineGain.gain.value = 0.08;
+    this.engineGain.gain.value = 0.06;
 
     this.osc.connect(this.filter);
     this.subOsc.connect(this.filter);
     this.filter.connect(this.engineGain);
-    this.engineGain.connect(this.ctx.destination);
+    this.engineGain.connect(this.sfxGain);
 
     this.osc.start();
     this.subOsc.start();
 
-    // Procedural Wind Stream (White noise buffer through highpass filter)
+    // Procedural Wind Stream (White noise buffer through bandpass filter -> sfxGain)
     try {
       const bufSize = this.ctx.sampleRate * 2;
       const noiseBuffer = this.ctx.createBuffer(1, bufSize, this.ctx.sampleRate);
@@ -74,7 +91,7 @@ export class AudioManager {
 
       this.noiseNode.connect(windFilter);
       windFilter.connect(this.windGain);
-      this.windGain.connect(this.ctx.destination);
+      this.windGain.connect(this.sfxGain);
       this.noiseNode.start();
     } catch {
       // Audio buffer fallbacks
@@ -83,33 +100,123 @@ export class AudioManager {
     this.initialized = true;
   }
 
-  updateEngine(rpm = 1200, gear = 1, speedRatio = 0, isAccelerating = false, isBraking = false) {
+  startMusic() {
+    this.init();
+    if (!this.ctx || this.musicInterval) return;
+
+    // Subtle 130 BPM procedural arcade bassline pulse
+    const bassNotes = [110, 110, 130.81, 146.83, 110, 110, 164.81, 146.83];
+    this.musicInterval = setInterval(() => {
+      if (!this.ctx || this.ctx.state !== 'running' || this.isMuted || this.musicVolume <= 0.01) return;
+      try {
+        const now = this.ctx.currentTime;
+        const freq = bassNotes[this.musicStep % bassNotes.length];
+        this.musicStep++;
+
+        const osc = this.ctx.createOscillator();
+        const filter = this.ctx.createBiquadFilter();
+        const gain = this.ctx.createGain();
+
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, now);
+
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(380, now);
+
+        gain.gain.setValueAtTime(0.09, now);
+        gain.gain.exponentialRampToValueAtTime(0.002, now + 0.2);
+
+        osc.connect(filter);
+        filter.connect(gain);
+        gain.connect(this.musicGain);
+
+        osc.start(now);
+        osc.stop(now + 0.21);
+      } catch { /* audio ignored */ }
+    }, 230);
+  }
+
+  stopMusic() {
+    if (this.musicInterval) {
+      clearInterval(this.musicInterval);
+      this.musicInterval = null;
+    }
+  }
+
+  updateEngine(rpm = 1200, gear = 1, speedRatio = 0, isAccelerating = false) {
     if (!this.initialized || !this.ctx || this.isMuted) return;
-    if (this.ctx.state === 'suspended') this.ctx.resume();
+    if (this.ctx.state === 'suspended') return;
 
     this.currentGear = gear;
     const now = this.ctx.currentTime;
 
-    // RPM frequencies: 1200 RPM -> ~40Hz; 10000 RPM -> ~330Hz
+    // Smoothed pitch & filter transitions prevent abrupt jumps between gears
     const normRpm = Math.max(0, Math.min(1.0, (rpm - 1200) / 8800));
-    const baseFreq = 48 + normRpm * 260 + (isAccelerating ? 15 : 0);
+    const gearBlend = (gear - 1) * 8;
+    const baseFreq = 48 + normRpm * 235 + gearBlend + (isAccelerating ? 12 : 0);
 
-    this.osc.frequency.setTargetAtTime(baseFreq, now, 0.04);
-    this.subOsc.frequency.setTargetAtTime(baseFreq * 0.5, now, 0.04);
+    this.osc.frequency.setTargetAtTime(baseFreq, now, 0.09);
+    this.subOsc.frequency.setTargetAtTime(baseFreq * 0.5, now, 0.09);
 
-    // Dynamic exhaust filter opening
-    const filterFreq = 380 + normRpm * 1400 + (isAccelerating ? 350 : 0);
-    this.filter.frequency.setTargetAtTime(filterFreq, now, 0.05);
+    const filterFreq = 380 + normRpm * 1350 + (isAccelerating ? 280 : 0);
+    this.filter.frequency.setTargetAtTime(filterFreq, now, 0.09);
 
-    // Engine volume
-    const vol = speedRatio > 0.02 ? 0.095 : 0.045;
-    this.engineGain.gain.setTargetAtTime(vol, now, 0.08);
+    const vol = speedRatio > 0.02 ? 0.09 : 0.045;
+    this.engineGain.gain.setTargetAtTime(vol, now, 0.12);
 
-    // Wind roar volume scaling with speed^2
+    // Wind roar volume scaling smoothly with speed
     if (this.windGain) {
       const windVol = Math.pow(speedRatio, 1.8) * 0.14;
-      this.windGain.gain.setTargetAtTime(windVol, now, 0.1);
+      this.windGain.gain.setTargetAtTime(windVol, now, 0.12);
     }
+  }
+
+  // Compatibility helper for Garage preview rev button
+  updatePitch(speedRatio, isAccelerating, isBraking) {
+    const fakeGear = Math.min(6, Math.max(1, Math.floor(speedRatio * 6) + 1));
+    const fakeRpm = 1200 + speedRatio * 8200;
+    this.updateEngine(fakeRpm, fakeGear, speedRatio, isAccelerating, isBraking);
+  }
+
+  setSfxVolume(vol) {
+    this.sfxVolume = Math.max(0, Math.min(1, vol));
+    if (this.sfxGain && this.ctx) {
+      this.sfxGain.gain.setTargetAtTime(this.sfxVolume, this.ctx.currentTime, 0.03);
+    }
+  }
+
+  setMusicVolume(vol) {
+    this.musicVolume = Math.max(0, Math.min(1, vol));
+    if (this.musicGain && this.ctx) {
+      this.musicGain.gain.setTargetAtTime(this.musicVolume, this.ctx.currentTime, 0.03);
+    }
+  }
+
+  setVolume(vol) {
+    this.setSfxVolume(vol);
+  }
+
+  setMuted(muted) {
+    this.isMuted = !!muted;
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(this.isMuted ? 0 : 1, this.ctx.currentTime, 0.03);
+    }
+  }
+
+  pause() {
+    if (this.ctx && this.ctx.state === 'running') {
+      this.ctx.suspend();
+    }
+  }
+
+  resume() {
+    if (this.ctx && this.ctx.state === 'suspended') {
+      this.ctx.resume();
+    }
+  }
+
+  _sfxOut() {
+    return this.sfxGain || this.ctx?.destination;
   }
 
   playGearShiftPop() {
@@ -126,10 +233,10 @@ export class AudioManager {
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
 
       osc.connect(gain);
-      gain.connect(this.ctx.destination);
+      gain.connect(this._sfxOut());
       osc.start(now);
       osc.stop(now + 0.08);
-    } catch {}
+    } catch { /* audio ignored */ }
   }
 
   playCrash() {
@@ -156,9 +263,9 @@ export class AudioManager {
 
       noise.connect(filter);
       filter.connect(gain);
-      gain.connect(this.ctx.destination);
+      gain.connect(this._sfxOut());
       noise.start(now);
-    } catch {}
+    } catch { /* audio ignored */ }
   }
 
   playNitro() {
@@ -175,10 +282,10 @@ export class AudioManager {
       gain.gain.exponentialRampToValueAtTime(0.01, now + 0.5);
 
       osc.connect(gain);
-      gain.connect(this.ctx.destination);
+      gain.connect(this._sfxOut());
       osc.start(now);
       osc.stop(now + 0.5);
-    } catch {}
+    } catch { /* audio ignored */ }
   }
 
   playCoin() {
@@ -188,17 +295,17 @@ export class AudioManager {
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
       osc.type = 'triangle';
-      osc.frequency.setValueAtTime(987.77, now); // B5
-      osc.frequency.setValueAtTime(1318.51, now + 0.08); // E6
+      osc.frequency.setValueAtTime(987.77, now);
+      osc.frequency.setValueAtTime(1318.51, now + 0.08);
 
       gain.gain.setValueAtTime(0.18, now);
       gain.gain.exponentialRampToValueAtTime(0.01, now + 0.25);
 
       osc.connect(gain);
-      gain.connect(this.ctx.destination);
+      gain.connect(this._sfxOut());
       osc.start(now);
       osc.stop(now + 0.25);
-    } catch {}
+    } catch { /* audio ignored */ }
   }
 
   playNearMiss() {
@@ -215,10 +322,10 @@ export class AudioManager {
       gain.gain.exponentialRampToValueAtTime(0.01, now + 0.2);
 
       osc.connect(gain);
-      gain.connect(this.ctx.destination);
+      gain.connect(this._sfxOut());
       osc.start(now);
       osc.stop(now + 0.2);
-    } catch {}
+    } catch { /* audio ignored */ }
   }
 
   playHorn() {
@@ -227,9 +334,9 @@ export class AudioManager {
       if (this.ctx.state === 'suspended') this.ctx.resume();
       const now = this.ctx.currentTime;
       const notes = [
-        { f: 587.33, t: 0, d: 0.14 }, // D5
-        { f: 739.99, t: 0.12, d: 0.14 }, // F#5
-        { f: 880.0, t: 0.24, d: 0.26 }, // A5
+        { f: 587.33, t: 0, d: 0.14 },
+        { f: 739.99, t: 0.12, d: 0.14 },
+        { f: 880.0, t: 0.24, d: 0.26 },
       ];
       notes.forEach(({ f, t, d }) => {
         const osc = this.ctx.createOscillator();
@@ -247,12 +354,12 @@ export class AudioManager {
 
         osc.connect(filter);
         filter.connect(gain);
-        gain.connect(this.ctx.destination);
+        gain.connect(this._sfxOut());
 
         osc.start(now + t);
         osc.stop(now + t + d);
       });
-    } catch {}
+    } catch { /* audio ignored */ }
   }
 
   playAirtimeJump() {
@@ -269,10 +376,10 @@ export class AudioManager {
       gain.gain.exponentialRampToValueAtTime(0.01, now + 0.45);
 
       osc.connect(gain);
-      gain.connect(this.ctx.destination);
+      gain.connect(this._sfxOut());
       osc.start(now);
       osc.stop(now + 0.45);
-    } catch {}
+    } catch { /* audio ignored */ }
   }
 
   playLandThud() {
@@ -289,10 +396,10 @@ export class AudioManager {
       gain.gain.exponentialRampToValueAtTime(0.01, now + 0.24);
 
       osc.connect(gain);
-      gain.connect(this.ctx.destination);
+      gain.connect(this._sfxOut());
       osc.start(now);
       osc.stop(now + 0.24);
-    } catch {}
+    } catch { /* audio ignored */ }
   }
 
   playRingChime() {
@@ -309,11 +416,11 @@ export class AudioManager {
         gain.gain.exponentialRampToValueAtTime(0.005, now + i * 0.05 + 0.35);
 
         osc.connect(gain);
-        gain.connect(this.ctx.destination);
+        gain.connect(this._sfxOut());
         osc.start(now + i * 0.05);
         osc.stop(now + i * 0.05 + 0.35);
       });
-    } catch {}
+    } catch { /* audio ignored */ }
   }
 
   playDraftBoost() {
@@ -330,10 +437,10 @@ export class AudioManager {
       gain.gain.exponentialRampToValueAtTime(0.01, now + 0.35);
 
       osc.connect(gain);
-      gain.connect(this.ctx.destination);
+      gain.connect(this._sfxOut());
       osc.start(now);
       osc.stop(now + 0.35);
-    } catch {}
+    } catch { /* audio ignored */ }
   }
 
   playSkidScreech() {
@@ -360,12 +467,13 @@ export class AudioManager {
 
       source.connect(filter);
       filter.connect(gain);
-      gain.connect(this.ctx.destination);
+      gain.connect(this._sfxOut());
       source.start(now);
-    } catch {}
+    } catch { /* audio ignored */ }
   }
 
   stop() {
+    this.stopMusic();
     if (this.engineGain && this.ctx) {
       this.engineGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.2);
     }

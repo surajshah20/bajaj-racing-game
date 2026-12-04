@@ -1,11 +1,15 @@
 import * as THREE from 'three';
 
+const _targetCamHeading = new THREE.Vector3();
+const _targetPos = new THREE.Vector3();
+const _lookTarget = new THREE.Vector3();
+
 /**
  * Camera System for Motorcycle Racing
  * - Spring-arm chase cam with speed-based positional lag
- * - Dynamic FOV scaling (60 -> 85) based on velocity & boost
- * - Corner look-ahead & camera roll leaning into turns
- * - Landing impact shake, crash wobble, and toggleable modes (Chase, Close, Far, Helmet)
+ * - Dynamic FOV scaling (60 -> 85 in Chase) smoothed with speed & airtime
+ * - Subtle speed-based micro-shake + impact shake, smoothed roll with lean
+ * - Toggleable modes via C key (Chase, Close, Far, Helmet)
  */
 export class RacingCamera {
   constructor() {
@@ -14,6 +18,7 @@ export class RacingCamera {
     this.camPos = new THREE.Vector3();
     this.shakeIntensity = 0;
     this.shakeTime = 0;
+    this.currentRoll = 0;
     this.initialized = false;
   }
 
@@ -30,44 +35,49 @@ export class RacingCamera {
     this.shakeIntensity = Math.min(1.0, this.shakeIntensity + intensity);
   }
 
-  update(camera, bikePos, tangent, rightVector, speedRatio, lean, isAirborne, verticalOffset, delta) {
+  update(camera, bikePos, tangent, rightVector, speedRatio, lean, isAirborne, verticalOffset, delta, isNitro = false) {
+    const dt = Math.min(delta, 0.05);
     if (!this.initialized) {
       this.camHeading.copy(tangent);
       this.initialized = true;
     }
 
     // Cam heading tracks tangent with corner look-ahead
-    const targetCamHeading = new THREE.Vector3()
+    _targetCamHeading
       .copy(tangent)
       .addScaledVector(rightVector, lean * 0.18)
       .normalize();
 
-    this.camHeading.lerp(targetCamHeading, Math.min(1.0, delta * 8.0)).normalize();
+    this.camHeading.lerp(_targetCamHeading, Math.min(1.0, dt * 8.0)).normalize();
 
     // Configuration presets per camera mode
     let followDist = 6.2 + speedRatio * 1.5;
     let camHeight = 3.0 + speedRatio * 0.35;
     let lookAhead = 24.0;
-    let baseFov = 60;
+    let minFov = 60;
+    let maxFov = 85;
 
     if (this.mode === 1) {
       // Close Chase
       followDist = 4.4 + speedRatio * 0.8;
       camHeight = 2.1 + speedRatio * 0.2;
       lookAhead = 18.0;
-      baseFov = 65;
+      minFov = 64;
+      maxFov = 85;
     } else if (this.mode === 2) {
       // Far Panoramic
       followDist = 9.8 + speedRatio * 2.0;
       camHeight = 4.6 + speedRatio * 0.6;
       lookAhead = 32.0;
-      baseFov = 54;
+      minFov = 56;
+      maxFov = 78;
     } else if (this.mode === 3) {
       // First-Person / Helmet Cam
       followDist = -0.15;
       camHeight = 1.35;
       lookAhead = 26.0;
-      baseFov = 75;
+      minFov = 72;
+      maxFov = 88;
     }
 
     if (isAirborne) {
@@ -85,35 +95,45 @@ export class RacingCamera {
     const targetY = bikePos.y + camHeight;
     const targetZ = bikePos.z - this.camHeading.z * followDist;
 
-    // Smooth spring lag
-    this.camPos.lerp(new THREE.Vector3(targetX, targetY, targetZ), Math.min(1.0, delta * 12.0));
+    // Smooth spring-arm follow
+    _targetPos.set(targetX, targetY, targetZ);
+    this.camPos.lerp(_targetPos, Math.min(1.0, dt * 12.0));
 
-    // Impact & terrain shake decay
-    if (this.shakeIntensity > 0.001) {
-      this.shakeTime += delta * 42.0;
-      const shakeOffsetX = (Math.sin(this.shakeTime * 1.3) * this.shakeIntensity) * 0.25;
-      const shakeOffsetY = (Math.cos(this.shakeTime * 1.7) * this.shakeIntensity) * 0.25;
+    // Combined speed-based micro-shake and decaying impact shake
+    this.shakeTime += dt * (28.0 + speedRatio * 20.0);
+    const speedShake = Math.max(0, speedRatio - 0.35) * 0.045;
+    const totalShake = this.shakeIntensity * 0.25 + speedShake;
+
+    if (totalShake > 0.0005) {
+      const shakeOffsetX = Math.sin(this.shakeTime * 1.3) * totalShake;
+      const shakeOffsetY = Math.cos(this.shakeTime * 1.7) * totalShake;
       camera.position.set(this.camPos.x + shakeOffsetX, this.camPos.y + shakeOffsetY, this.camPos.z);
-      this.shakeIntensity = THREE.MathUtils.lerp(this.shakeIntensity, 0, delta * 4.5);
     } else {
       camera.position.copy(this.camPos);
     }
 
+    if (this.shakeIntensity > 0.001) {
+      this.shakeIntensity = THREE.MathUtils.lerp(this.shakeIntensity, 0, Math.min(1.0, dt * 4.5));
+    } else {
+      this.shakeIntensity = 0;
+    }
+
     // Look at target ahead on road
-    const lookTarget = new THREE.Vector3(
+    _lookTarget.set(
       bikePos.x + this.camHeading.x * lookAhead,
       bikePos.y + 1.25,
       bikePos.z + this.camHeading.z * lookAhead
     );
 
-    camera.lookAt(lookTarget);
+    camera.lookAt(_lookTarget);
 
-    // Roll lean camera subtly into turn for visceral sense of speed
-    camera.rotateZ(lean * 0.09);
+    // Smooth camera roll leaning into turns
+    this.currentRoll = THREE.MathUtils.lerp(this.currentRoll, lean * 0.11, Math.min(1.0, dt * 10.0));
+    camera.rotateZ(this.currentRoll);
 
-    // Dynamic FOV with speed & airtime
-    const targetFov = baseFov + speedRatio * 18.0 + (isAirborne ? 6.0 : 0);
-    camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, delta * 6.0);
+    // Dynamic FOV (60 -> 85 in Chase) smoothed with speed, nitro kick & airtime
+    const targetFov = minFov + speedRatio * (maxFov - minFov) + (isNitro ? 7.0 : 0) + (isAirborne ? 4.0 : 0);
+    camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, Math.min(1.0, dt * 5.0));
     camera.updateProjectionMatrix();
   }
 }

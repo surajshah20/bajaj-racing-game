@@ -4,6 +4,7 @@ import * as THREE from 'three';
 
 const MAX_SPARKS = 45;
 const MAX_SKID_PUFFS = 30;
+const _vfxOffset = new THREE.Vector3();
 
 // Soft feathered radial gradient neon underglow texture (no harsh rectangle edges)
 function getUnderglowTexture() {
@@ -22,7 +23,7 @@ function getUnderglowTexture() {
   return tex;
 }
 
-export default function BikeVFX({ bikeRef, bikeStateRef, accentColor = '#00e5ff' }) {
+export default function BikeVFX({ bikeRef, bikeStateRef, accentColor = '#00e5ff', gameState = 'PLAYING' }) {
   const underglowRef = useRef();
   const sparksRef = useRef();
   const skidPuffsRef = useRef();
@@ -31,9 +32,10 @@ export default function BikeVFX({ bikeRef, bikeStateRef, accentColor = '#00e5ff'
 
   const glowTex = useMemo(() => getUnderglowTexture(), []);
 
-  // Procedural sparks pool
-  const sparks = useMemo(() => {
-    return Array.from({ length: MAX_SPARKS }).map(() => ({
+  // Procedural sparks pool (held in ref for mutable per-frame updates)
+  const sparksPoolRef = useRef(null);
+  if (sparksPoolRef.current == null) {
+    sparksPoolRef.current = Array.from({ length: MAX_SPARKS }).map(() => ({
       active: false,
       pos: new THREE.Vector3(),
       vel: new THREE.Vector3(),
@@ -41,11 +43,12 @@ export default function BikeVFX({ bikeRef, bikeStateRef, accentColor = '#00e5ff'
       maxLife: 0.28,
       size: 0.12,
     }));
-  }, []);
+  }
 
   // Procedural skid smoke puffs pool
-  const skidPuffs = useMemo(() => {
-    return Array.from({ length: MAX_SKID_PUFFS }).map(() => ({
+  const skidPuffsPoolRef = useRef(null);
+  if (skidPuffsPoolRef.current == null) {
+    skidPuffsPoolRef.current = Array.from({ length: MAX_SKID_PUFFS }).map(() => ({
       active: false,
       pos: new THREE.Vector3(),
       vel: new THREE.Vector3(),
@@ -53,17 +56,21 @@ export default function BikeVFX({ bikeRef, bikeStateRef, accentColor = '#00e5ff'
       maxLife: 0.45,
       size: 0.35,
     }));
-  }, []);
+  }
 
-  const dummy = useMemo(() => new THREE.Object3D(), []);
+  const dummyRef = useRef(new THREE.Object3D());
 
   useFrame((state, delta) => {
-    if (!bikeRef.current) return;
+    if (gameState !== 'PLAYING' || !bikeRef.current) return;
     const bikeState = bikeStateRef.current || {};
     const bikePos = bikeRef.current.position;
     const bikeQuat = bikeRef.current.quaternion;
+    const sparks = sparksPoolRef.current;
+    const skidPuffs = skidPuffsPoolRef.current;
+    const dummy = dummyRef.current;
 
     const isBraking = bikeState.isBraking;
+    const isWheelie = bikeState.isWheelie;
     const isDrifting = Math.abs(bikeState.lean || 0) > 0.38;
     const isScraping = bikeState.isScraping || (isDrifting && (bikeState.speedRatio || 0) > 0.4);
     const isNitro = bikeState.isNitro;
@@ -89,7 +96,8 @@ export default function BikeVFX({ bikeRef, bikeStateRef, accentColor = '#00e5ff'
           dead.maxLife = 0.2 + Math.random() * 0.15;
           // Spawn near rear tire / footpeg
           const side = (Math.random() - 0.5) * 0.4;
-          dead.pos.copy(bikePos).add(new THREE.Vector3(side, 0.05, -0.6).applyQuaternion(bikeQuat));
+          _vfxOffset.set(side, 0.05, -0.6).applyQuaternion(bikeQuat);
+          dead.pos.copy(bikePos).add(_vfxOffset);
           // Shoot backwards and up with bounce
           dead.vel.set(
             (Math.random() - 0.5) * 3,
@@ -134,14 +142,21 @@ export default function BikeVFX({ bikeRef, bikeStateRef, accentColor = '#00e5ff'
       sparksRef.current.instanceMatrix.needsUpdate = true;
     }
 
-    // 4. TIRE SKID SMOKE
-    if (isBraking && (bikeState.speedRatio || 0) > 0.2) {
-      const dead = skidPuffs.find((p) => !p.active);
+    // 4. TIRE SKID & WHEELIE SMOKE
+    if ((isBraking && (bikeState.speedRatio || 0) > 0.2) || isWheelie) {
+      let dead = null;
+      for (let i = 0; i < MAX_SKID_PUFFS; i++) {
+        if (!skidPuffs[i].active) {
+          dead = skidPuffs[i];
+          break;
+        }
+      }
       if (dead) {
         dead.active = true;
         dead.life = 0;
         dead.maxLife = 0.35 + Math.random() * 0.2;
-        dead.pos.copy(bikePos).add(new THREE.Vector3(0, 0.1, -0.7).applyQuaternion(bikeQuat));
+        _vfxOffset.set(0, 0.1, -0.7).applyQuaternion(bikeQuat);
+        dead.pos.copy(bikePos).add(_vfxOffset);
         dead.vel.set((Math.random() - 0.5) * 1.5, 0.8 + Math.random() * 1.5, -3).applyQuaternion(bikeQuat);
       }
     }

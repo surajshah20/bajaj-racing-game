@@ -1,29 +1,47 @@
-import { useMemo } from 'react';
-import { trackCurve, RING_ROAD_CHECKPOINTS, getNearestCheckpoint } from '../../utils/trackPath';
+import { useMemo, useEffect, useRef } from 'react';
+import { trackCurve, RING_ROAD_CHECKPOINTS } from '../../utils/trackPath';
+import { raceTelemetry } from '../../utils/store';
 import StuntFeed from './StuntFeed';
 
+function formatLapTime(totalSeconds) {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = Math.floor(totalSeconds % 60);
+  const ms = Math.floor((totalSeconds % 1) * 100);
+  return `${mins < 10 ? '0' : ''}${mins}:${secs < 10 ? '0' : ''}${secs}.${ms < 10 ? '0' : ''}${ms}`;
+}
+
 /**
- * Kathmandu Ring Road Race HUD
- * Real-time circuit minimap, sector announcements, gear indicator, stopwatch & near-miss badges.
+ * Minimalist Race HUD
+ * Top bar: secondary score/coins, lap timer + best time + thin progress bar, camera & pause controls.
+ * Bottom-left: unobtrusive Ring Road minimap.
  */
 export function RaceHUD({
   progress = 0,
-  speedKmh = 0,
-  score = 5000,
+  score = 0,
   coinsCollected = 0,
-  raceTime = 0,
   nearMissActive = false,
   cameraMode = 0,
   setCameraMode,
   gameState,
   setGameState,
   showTouchControls = false,
-  setShowTouchControls,
   currentStunt,
   comboMultiplier = 1,
+  selectedBikeId = 'pulsar220f',
 }) {
-  const progressRatio = (progress / 100) % 1.0;
-  const currentCheckpoint = getNearestCheckpoint(progressRatio);
+  const stopwatchRef = useRef(null);
+  const progressClamped = Math.max(0, Math.min(100, progress));
+  const progressRatio = (progressClamped / 100) % 1.0;
+
+  const bestLapSeconds = useMemo(() => {
+    try {
+      const raw = localStorage.getItem(`bajaj_best_lap_${selectedBikeId}`);
+      const parsed = raw ? parseFloat(raw) : NaN;
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    } catch {
+      return null;
+    }
+  }, [selectedBikeId]);
 
   // Map 3D curve directly to 2D SVG path (North = -Z, East = +X)
   const trackSVGPath = useMemo(() => {
@@ -41,197 +59,275 @@ export function RaceHUD({
     return { x: pt.x, z: pt.z };
   }, [progressRatio]);
 
-  // Simulated gear based on speed
-  const gear = Math.min(6, Math.max(1, Math.floor(speedKmh / 22) + 1));
-  const rpmPercent = Math.min(100, ((speedKmh % 22) / 22) * 100);
+  const cameraNames = ['CHASE', 'CLOSE', 'FAR', 'HELMET'];
 
-  const cameraNames = ['CHASE', 'CLOSE', 'FAR'];
+  // Update stopwatch directly via DOM ref (zero React re-renders)
+  useEffect(() => {
+    let rafId;
+    const updateClock = () => {
+      if (stopwatchRef.current) {
+        stopwatchRef.current.textContent = formatLapTime(raceTelemetry.raceTime);
+      }
+      rafId = requestAnimationFrame(updateClock);
+    };
+    rafId = requestAnimationFrame(updateClock);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
 
-  const formatStopwatch = (totalSeconds) => {
-    const mins = Math.floor(totalSeconds / 60);
-    const secs = Math.floor(totalSeconds % 60);
-    const ms = Math.floor((totalSeconds % 1) * 100);
-    return `${mins < 10 ? '0' : ''}${mins}:${secs < 10 ? '0' : ''}${secs}.${ms < 10 ? '0' : ''}${ms}`;
-  };
+  const mapSize = showTouchControls ? '76px' : '92px';
 
   return (
-    <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 12, fontFamily: 'system-ui, sans-serif' }}>
-
-      {/* TOP HEADER BAR */}
+    <div
+      style={{
+        position: 'absolute',
+        inset: 0,
+        pointerEvents: 'none',
+        zIndex: 12,
+        fontFamily: 'var(--font-ui)',
+        color: 'var(--text-primary, #f4f6f9)',
+      }}
+    >
+      {/* MINIMAL TOP BAR */}
       <div
         style={{
           position: 'absolute',
           top: 0,
           left: 0,
           right: 0,
-          padding: '10px 14px',
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'flex-start',
-          background: 'linear-gradient(to bottom, rgba(0,0,0,0.85) 0%, rgba(0,0,0,0) 100%)',
+          padding: '12px 16px',
+          display: 'grid',
+          gridTemplateColumns: '1fr auto 1fr',
+          alignItems: 'center',
+          gap: '12px',
+          background: 'linear-gradient(to bottom, rgba(8, 10, 14, 0.78) 0%, rgba(8, 10, 14, 0) 100%)',
           boxSizing: 'border-box',
         }}
       >
-        {/* Left: Score & Dashain Coins */}
-        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-          <div style={{ background: 'rgba(0,0,0,0.65)', padding: '6px 12px', borderRadius: '8px', border: '1px solid #444' }}>
-            <span style={{ fontSize: '10px', color: '#aaa', textTransform: 'uppercase', display: 'block', letterSpacing: '1px' }}>Score</span>
-            <span style={{ color: '#f7b500', fontSize: '20px', fontWeight: '800' }}>{score}</span>
+        {/* Left: Small secondary Score & Coins */}
+        <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'baseline',
+              gap: '6px',
+              background: 'var(--surface, rgba(16, 19, 24, 0.78))',
+              border: '1px solid var(--border, rgba(255, 255, 255, 0.14))',
+              borderRadius: 'var(--radius, 8px)',
+              padding: '5px 10px',
+            }}
+          >
+            <span style={{ fontSize: '10px', color: 'var(--text-secondary, #9aa4b2)', letterSpacing: '0.8px', textTransform: 'uppercase' }}>
+              PTS
+            </span>
+            <span style={{ fontSize: '13px', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+              {score}
+            </span>
           </div>
 
-          <div style={{ background: 'rgba(0,0,0,0.65)', padding: '6px 10px', borderRadius: '8px', border: '1px solid #444', display: 'flex', alignItems: 'center', gap: '5px' }}>
-            <span style={{ fontSize: '16px' }}>🪙</span>
-            <div>
-              <span style={{ fontSize: '9px', color: '#aaa', display: 'block' }}>COINS</span>
-              <span style={{ color: '#fff', fontSize: '16px', fontWeight: 'bold' }}>{coinsCollected}</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Center: Kathmandu Sector Announcement & Live Stopwatch */}
-        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px' }}>
-          <div style={{ textAlign: 'center', background: 'rgba(10,14,20,0.75)', padding: '5px 16px', borderRadius: '20px', border: '1px solid #005a9c', boxShadow: '0 2px 10px rgba(0,90,156,0.3)' }}>
-            <div style={{ fontSize: '14px', fontWeight: 'bold', color: '#ffffff', letterSpacing: '0.5px' }}>
-              {currentCheckpoint.nepali}
-            </div>
-            <div style={{ fontSize: '10px', color: '#f7b500', textTransform: 'uppercase', letterSpacing: '1px' }}>
-              {currentCheckpoint.name} • {currentCheckpoint.desc}
-            </div>
-          </div>
-
-          <div style={{ background: 'rgba(0,0,0,0.6)', padding: '2px 10px', borderRadius: '12px', border: '1px solid #333' }}>
-            <span style={{ fontSize: '11px', color: '#00e5ff', fontFamily: 'monospace', fontWeight: 'bold', letterSpacing: '1px' }}>
-              ⏱ {formatStopwatch(raceTime)}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'baseline',
+              gap: '6px',
+              background: 'var(--surface, rgba(16, 19, 24, 0.78))',
+              border: '1px solid var(--border, rgba(255, 255, 255, 0.14))',
+              borderRadius: 'var(--radius, 8px)',
+              padding: '5px 10px',
+            }}
+          >
+            <span style={{ fontSize: '10px', color: 'var(--text-secondary, #9aa4b2)', letterSpacing: '0.8px', textTransform: 'uppercase' }}>
+              COINS
+            </span>
+            <span style={{ fontSize: '13px', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+              {coinsCollected}
             </span>
           </div>
         </div>
 
-        {/* Right: Camera Switcher, Touch Toggle & Pause */}
-        <div style={{ display: 'flex', gap: '8px', alignItems: 'center', pointerEvents: 'auto' }}>
-          {setShowTouchControls && (
-            <button
-              onClick={() => setShowTouchControls((prev) => !prev)}
-              style={{
-                background: showTouchControls ? 'rgba(0, 229, 255, 0.22)' : 'rgba(20,20,25,0.85)',
-                color: showTouchControls ? '#00e5ff' : '#aaa',
-                border: showTouchControls ? '1px solid #00e5ff' : '1px solid #555',
-                borderRadius: '8px',
-                padding: '6px 10px',
-                cursor: 'pointer',
-                fontSize: '11px',
-                fontWeight: 'bold',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '4px',
-              }}
-              title="Toggle On-Screen Touch Controls"
-            >
-              <span>🎮</span> {showTouchControls ? 'TOUCH ON' : 'TOUCH OFF'}
-            </button>
-          )}
+        {/* Center: Lap Time, Best Time & Thin Progress Bar */}
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: '6px',
+            minWidth: '220px',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'baseline',
+              gap: '16px',
+              background: 'var(--surface, rgba(16, 19, 24, 0.82))',
+              border: '1px solid var(--border, rgba(255, 255, 255, 0.14))',
+              borderRadius: 'var(--radius, 8px)',
+              padding: '5px 14px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: '6px' }}>
+              <span style={{ fontSize: '10px', color: 'var(--text-secondary, #9aa4b2)', letterSpacing: '0.8px', textTransform: 'uppercase' }}>
+                LAP
+              </span>
+              <span
+                ref={stopwatchRef}
+                style={{
+                  fontSize: '16px',
+                  fontWeight: 700,
+                  fontVariantNumeric: 'tabular-nums',
+                  letterSpacing: '0.5px',
+                }}
+              >
+                00:00.00
+              </span>
+            </div>
 
+            <div style={{ width: '1px', height: '14px', background: 'var(--border, rgba(255, 255, 255, 0.14))' }} />
+
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: '6px' }}>
+              <span style={{ fontSize: '10px', color: 'var(--text-secondary, #9aa4b2)', letterSpacing: '0.8px', textTransform: 'uppercase' }}>
+                BEST
+              </span>
+              <span
+                style={{
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  color: bestLapSeconds ? '#6fb3ff' : 'var(--text-secondary, #9aa4b2)',
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              >
+                {bestLapSeconds ? formatLapTime(bestLapSeconds) : '--:--.--'}
+              </span>
+            </div>
+          </div>
+
+          {/* Thin Lap Progress Bar */}
+          <div
+            style={{
+              width: '100%',
+              height: '3px',
+              background: 'rgba(255, 255, 255, 0.14)',
+              borderRadius: '2px',
+              overflow: 'hidden',
+            }}
+          >
+            <div
+              className="hud-animated"
+              style={{
+                width: `${progressClamped}%`,
+                height: '100%',
+                background: 'var(--accent, #0066cc)',
+                transition: 'width 0.12s linear',
+              }}
+            />
+          </div>
+        </div>
+
+        {/* Right: Compact Camera & Pause ghost buttons */}
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center', justifyContent: 'flex-end', pointerEvents: 'auto' }}>
           {setCameraMode && (
             <button
-              onClick={() => setCameraMode((prev) => (prev + 1) % 3)}
+              onClick={() => setCameraMode((prev) => (prev + 1) % 4)}
+              className="garage-btn"
               style={{
-                background: 'rgba(20,20,25,0.85)',
-                color: '#fff',
-                border: '1px solid #555',
-                borderRadius: '8px',
+                background: 'var(--surface, rgba(16, 19, 24, 0.78))',
+                color: 'var(--text-primary, #f4f6f9)',
+                border: '1px solid var(--border, rgba(255, 255, 255, 0.16))',
+                borderRadius: 'var(--radius, 8px)',
                 padding: '6px 10px',
                 cursor: 'pointer',
                 fontSize: '11px',
-                fontWeight: 'bold',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '4px',
+                fontWeight: 600,
+                letterSpacing: '0.6px',
+                fontFamily: 'var(--font-ui)',
               }}
-              title="Change Camera Angle (Press C)"
+              title="Change Camera Angle (C)"
             >
-              <span>🎥</span> {cameraNames[cameraMode]}
+              CAM: {cameraNames[cameraMode] || 'CHASE'}
             </button>
           )}
 
           <button
             onClick={() => setGameState(gameState === 'PLAYING' ? 'PAUSED' : 'PLAYING')}
+            className="garage-btn"
             style={{
-              background: 'rgba(20,20,25,0.85)',
-              border: '1px solid #555',
-              color: 'white',
-              fontSize: '16px',
+              background: 'var(--surface, rgba(16, 19, 24, 0.78))',
+              border: '1px solid var(--border, rgba(255, 255, 255, 0.16))',
+              color: 'var(--text-primary, #f4f6f9)',
+              fontSize: '11px',
+              fontWeight: 600,
+              letterSpacing: '0.6px',
               cursor: 'pointer',
               padding: '6px 10px',
-              borderRadius: '8px',
+              borderRadius: 'var(--radius, 8px)',
+              fontFamily: 'var(--font-ui)',
             }}
+            title="Pause Race (Esc)"
           >
-            {gameState === 'PAUSED' ? '▶️' : '⏸️'}
+            {gameState === 'PAUSED' ? 'RESUME' : 'PAUSE'}
           </button>
         </div>
       </div>
 
-      {/* ROBLOX FLOATING ARCADE STUNT COMBO FEED */}
+      {/* TOP-RIGHT STUNT / NEAR-MISS NOTIFICATIONS (never blocks center) */}
       <StuntFeed currentStunt={currentStunt} comboMultiplier={comboMultiplier} />
 
-      {/* FLOATING NEAR-MISS BONUS BADGE */}
       {nearMissActive && !currentStunt && (
         <div
+          className="hud-animated"
           style={{
             position: 'absolute',
-            top: '115px',
-            left: '50%',
-            transform: 'translateX(-50%)',
-            background: 'linear-gradient(135deg, #ff0055 0%, #ff5500 100%)',
-            color: '#ffffff',
-            padding: '8px 20px',
-            borderRadius: '24px',
-            fontWeight: '900',
-            fontSize: '15px',
-            letterSpacing: '1px',
-            boxShadow: '0 4px 20px rgba(255, 0, 85, 0.6)',
-            animation: 'pulse 0.3s ease-in-out',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
+            top: '64px',
+            right: '16px',
+            background: 'var(--surface, rgba(16, 19, 24, 0.88))',
+            backdropFilter: 'blur(8px)',
+            color: 'var(--text-primary, #f4f6f9)',
+            padding: '8px 14px',
+            borderRadius: 'var(--radius, 8px)',
+            border: '1px solid var(--border, rgba(255, 255, 255, 0.14))',
+            borderLeft: '3px solid var(--accent, #0066cc)',
+            fontWeight: 700,
+            fontSize: '12px',
+            letterSpacing: '0.8px',
+            boxShadow: '0 6px 20px rgba(0, 0, 0, 0.45)',
             zIndex: 15,
           }}
         >
-          <span>⚡</span> NEAR MISS! +150
+          NEAR MISS <span style={{ color: '#6fb3ff', marginLeft: '6px' }}>+150</span>
         </div>
       )}
 
-      {/* KATHMANDU RING ROAD CIRCUIT MINIMAP (Top-Left) */}
+      {/* UNOBTRUSIVE CIRCUIT MINIMAP (Bottom-Left) */}
       <div
         style={{
           position: 'absolute',
-          top: '68px',
-          left: '12px',
-          width: '120px',
-          height: '120px',
-          backgroundColor: 'rgba(12, 16, 22, 0.75)',
-          borderRadius: '12px',
+          bottom: showTouchControls ? '108px' : '20px',
+          left: '16px',
+          width: mapSize,
+          height: mapSize,
+          background: 'var(--surface, rgba(16, 19, 24, 0.78))',
+          borderRadius: 'var(--radius, 8px)',
           padding: '8px',
-          border: '1px solid rgba(255, 255, 255, 0.2)',
-          boxShadow: '0 4px 15px rgba(0,0,0,0.5)',
+          border: '1px solid var(--border, rgba(255, 255, 255, 0.14))',
+          boxShadow: '0 4px 16px rgba(0, 0, 0, 0.45)',
           pointerEvents: 'none',
+          boxSizing: 'border-box',
         }}
       >
-        <div style={{ fontSize: '8px', color: '#aaa', fontWeight: 'bold', textAlign: 'center', marginBottom: '2px', letterSpacing: '0.5px' }}>
-          RING ROAD MAP
-        </div>
-        <svg viewBox="-620 -720 1200 1220" style={{ width: '100%', height: '90%' }}>
+        <svg viewBox="-620 -720 1200 1220" style={{ width: '100%', height: '100%' }}>
           <path
             d={trackSVGPath}
             fill="none"
-            stroke="rgba(255,255,255,0.15)"
-            strokeWidth="80"
+            stroke="rgba(255, 255, 255, 0.12)"
+            strokeWidth="85"
             strokeLinecap="round"
             strokeLinejoin="round"
           />
           <path
             d={trackSVGPath}
             fill="none"
-            stroke="#e31c25"
-            strokeWidth="35"
+            stroke="rgba(255, 255, 255, 0.42)"
+            strokeWidth="30"
             strokeLinecap="round"
             strokeLinejoin="round"
           />
@@ -241,26 +337,21 @@ export function RaceHUD({
               key={cp.id}
               cx={cp.x}
               cy={cp.z}
-              r="22"
-              fill="#f7b500"
-              stroke="#000"
-              strokeWidth="6"
+              r="18"
+              fill="rgba(255, 255, 255, 0.45)"
             />
           ))}
 
           <circle
             cx={dotPosition.x}
             cy={dotPosition.z}
-            r="38"
-            fill="#00e5ff"
+            r="46"
+            fill="#0066cc"
             stroke="#ffffff"
-            strokeWidth="12"
+            strokeWidth="14"
           />
         </svg>
       </div>
-
-      {/* Center speedometer has been relocated to bottom-right in hud.jsx for unobstructed bike viewing */}
-
     </div>
   );
 }

@@ -1,15 +1,17 @@
-import { useRef } from 'react';
+import { useRef, useEffect } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { trackCurve, TRACK_LENGTH } from '../../utils/trackPath';
 import { inputState } from '../../utils/store';
 import { INITIAL_TRAFFIC } from '../../utils/stuntConfig';
 
+const _norm = new THREE.Vector3();
+
 /**
  * 3D Procedural Kathmandu Highway Traffic Vehicles
  * Sajha Yatayat City Buses, HiAce Microbuses & Taxis moving along lanes.
  */
-export default function TrafficVehicles({ trafficRef }) {
+export default function TrafficVehicles({ trafficRef, gameState = 'PLAYING' }) {
   const localTraffic = useRef(
     INITIAL_TRAFFIC.map((veh) => ({
       ...veh,
@@ -23,20 +25,44 @@ export default function TrafficVehicles({ trafficRef }) {
 
   const vehicleGroups = useRef([]);
 
+  useEffect(() => {
+    if (gameState === 'MENU' || gameState === 'COUNTDOWN') {
+      localTraffic.current.forEach((veh, i) => {
+        veh.t = INITIAL_TRAFFIC[i].t;
+        veh.hazardFlash = false;
+      });
+    }
+  }, [gameState]);
+
   useFrame((state, delta) => {
     const isHonking = inputState.horn;
+    const shouldMove = gameState === 'PLAYING';
+    const trafficList = localTraffic.current;
+    const MIN_GAP_T = 0.022;
 
-    localTraffic.current.forEach((veh, i) => {
-      // Advance vehicle along the track spline
-      veh.t = (veh.t + (veh.speed * delta) / TRACK_LENGTH) % 1.0;
+    trafficList.forEach((veh, i) => {
+      // Advance vehicle along the track spline only during active race,
+      // capping speed if approaching another vehicle ahead so traffic never forms a wall.
+      if (shouldMove) {
+        let effectiveSpeed = veh.speed;
+        for (let j = 0; j < trafficList.length; j++) {
+          if (i === j) continue;
+          const other = trafficList[j];
+          const aheadGap = (other.t - veh.t + 1.0) % 1.0;
+          if (aheadGap > 0 && aheadGap < MIN_GAP_T) {
+            effectiveSpeed = Math.min(effectiveSpeed, other.speed * 0.95);
+          }
+        }
+        veh.t = (veh.t + (effectiveSpeed * delta) / TRACK_LENGTH) % 1.0;
+      }
 
       const p = trackCurve.getPointAt(veh.t);
       const tg = trackCurve.getTangentAt(veh.t);
-      const norm = new THREE.Vector3(-tg.z, 0, tg.x).normalize();
+      _norm.set(-tg.z, 0, tg.x).normalize();
 
-      veh.x = p.x + norm.x * veh.lane;
+      veh.x = p.x + _norm.x * veh.lane;
       veh.y = p.y + 0.02;
-      veh.z = p.z + norm.z * veh.lane;
+      veh.z = p.z + _norm.z * veh.lane;
       veh.rotY = Math.atan2(tg.x, tg.z);
 
       if (isHonking) {

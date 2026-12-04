@@ -1,16 +1,11 @@
-import * as CANNON from 'cannon-es';
 import * as THREE from 'three';
 
 /**
- * Motorcycle Physics Engine (Cannon-es + Realistic Drivetrain & Suspension Dynamics)
- * Runs at a fixed timestep of 1/120s with state interpolation.
- * Includes:
- * - Rigid-body chassis with mass & inertia
- * - Raycast dual-wheel spring-damper suspension
- * - Real engine torque by RPM curve with 6 gears, clutch delay, rev limiter & engine braking
- * - Aerodynamic drag (0.5 * rho * Cd * A * v^2) and downforce
- * - True forward acceleration along the heading vector
- * - Lean & steering dynamics
+ * Motorcycle Physics Engine (Fixed 1/120s Scalar Drivetrain, Aerodynamics & Suspension)
+ * - No cannon-es rigid-body overhead; drives spline rail-racer velocity cleanly
+ * - Torque-by-RPM curve with 6-speed automatic transmission, 120ms shift delay & rev limiter
+ * - Aerodynamic drag (0.5 * rho * Cd * A * v^2), rolling resistance & engine braking
+ * - Lean dynamics, wheelie/stoppie pitch, and front/rear suspension compression
  */
 
 export const DEFAULT_PHYSICS_PARAMS = {
@@ -34,47 +29,16 @@ export class MotorcyclePhysics {
   constructor(params = {}) {
     this.params = { ...DEFAULT_PHYSICS_PARAMS, ...params };
 
-    // Cannon World Setup
-    this.world = new CANNON.World({
-      gravity: new CANNON.Vec3(0, -9.81, 0),
-    });
-    this.world.broadphase = new CANNON.NaiveBroadphase();
-    this.world.solver.iterations = 10;
-
-    // Ground plane collider at road level (y = 0.0)
-    const groundMaterial = new CANNON.Material('groundMaterial');
-    const groundBody = new CANNON.Body({
-      mass: 0, // static body
-      shape: new CANNON.Plane(),
-      material: groundMaterial,
-    });
-    groundBody.quaternion.setFromAxisAngle(new CANNON.Vec3(1, 0, 0), -Math.PI / 2);
-    this.world.addBody(groundBody);
-
-    // Fixed Timestep Accumulator
+    // Fixed Timestep Accumulator (1/120s)
     this.fixedTimeStep = 1 / 120;
     this.accumulator = 0;
 
-    // Chassis Rigid Body
-    const chassisShape = new CANNON.Box(new CANNON.Vec3(0.24, 0.35, 0.70));
-    this.chassisBody = new CANNON.Body({
-      mass: this.params.chassisMass,
-      shape: chassisShape,
-      linearDamping: 0.02,
-      angularDamping: 0.2,
-    });
-    this.chassisBody.position.set(0, 0.5, 0);
-    this.world.addBody(this.chassisBody);
-
-    // Dynamic State Vectors (Three.js mirror)
-    this.position = new THREE.Vector3();
-    this.quaternion = new THREE.Quaternion();
-    this.velocity = new THREE.Vector3();
+    // Scalar Motion State
     this.forwardVelocity = 0; // m/s
     this.speed = 0; // m/s
     this.speedKmh = 0;
 
-    // Suspension Raycast State
+    // Suspension State
     this.frontSuspension = {
       compression: 0.45,
       travel: 0.14,
@@ -115,32 +79,31 @@ export class MotorcyclePhysics {
     this.isAirborne = false;
     this.airTime = 0;
     this.surfaceType = 'asphalt';
-
-    // Landing quality score
-    this.lastLandingQuality = null;
   }
 
-  reset(position = { x: 0, y: 0.02, z: 0 }, quaternion = null) {
-    this.chassisBody.position.set(position.x, position.y + 0.5, position.z);
-    this.chassisBody.velocity.set(0, 0, 0);
-    this.chassisBody.angularVelocity.set(0, 0, 0);
-    if (quaternion) {
-      this.chassisBody.quaternion.set(quaternion.x, quaternion.y, quaternion.z, quaternion.w);
-    } else {
-      this.chassisBody.quaternion.set(0, 0, 0, 1);
-    }
+  setParams(nextParams) {
+    if (!nextParams) return;
+    Object.assign(this.params, nextParams);
+  }
+
+  reset() {
     this.forwardVelocity = 0;
     this.speed = 0;
     this.speedKmh = 0;
     this.gear = 1;
     this.rpm = this.idleRpm;
+    this.clutchDisengagedTime = 0;
+    this.isRevLimiting = false;
     this.lean = 0;
+    this.targetLean = 0;
     this.wheeliePitch = 0;
     this.stoppiePitch = 0;
     this.isAirborne = false;
     this.airTime = 0;
-    this.lastLandingQuality = null;
     this.lastDriveForce = 0;
+    this.lastDragForce = 0;
+    this.lastTorque = 0;
+    this.accumulator = 0;
   }
 
   // Engine Torque Curve by RPM (Pulsar 220F style: healthy punch at mid-range)
@@ -148,31 +111,22 @@ export class MotorcyclePhysics {
     if (rpm < this.idleRpm) return 12;
     const norm = (rpm - this.idleRpm) / (this.maxRpm - this.idleRpm);
     const peak = Math.exp(-Math.pow((norm - 0.60) / 0.26, 2));
-    const baseTorque = 14.0 + peak * 16.0; // Nm at crankshaft
-    return baseTorque;
+    return 14.0 + peak * 16.0; // Nm at crankshaft
   }
 
-  step(delta, input, trackContext) {
+  step(delta, input) {
     this.accumulator += Math.min(delta, 0.1);
 
     while (this.accumulator >= this.fixedTimeStep) {
-      this.fixedUpdate(this.fixedTimeStep, input, trackContext);
+      this.fixedUpdate(this.fixedTimeStep, input);
       this.accumulator -= this.fixedTimeStep;
     }
 
-    // Synchronize to Three.js representation
-    this.position.set(this.chassisBody.position.x, this.chassisBody.position.y, this.chassisBody.position.z);
-    this.quaternion.set(
-      this.chassisBody.quaternion.x,
-      this.chassisBody.quaternion.y,
-      this.chassisBody.quaternion.z,
-      this.chassisBody.quaternion.w
-    );
     this.speed = this.forwardVelocity;
     this.speedKmh = Math.round(this.forwardVelocity * 3.6);
   }
 
-  fixedUpdate(dt, input, trackContext) {
+  fixedUpdate(dt, input) {
     const isGas = !!input.gas;
     const isBrake = !!input.brake;
     const isLeft = !!input.left;
@@ -183,13 +137,11 @@ export class MotorcyclePhysics {
 
     // 1. Drivetrain & Engine RPM
     if (isGas && this.clutchDisengagedTime <= 0) {
-      // RPM climbs with throttle
       const rpmClimbRate = 6200 / (currentGearRatio * 0.75);
       this.rpm = Math.min(this.maxRpm, this.rpm + rpmClimbRate * dt);
     } else if (isBrake) {
       this.rpm = Math.max(this.idleRpm, this.rpm - 8500 * dt);
     } else {
-      // Return to idle / wheel speed match
       const wheelCircumference = 2 * Math.PI * this.params.tireRadius;
       const wheelRpm = (this.forwardVelocity / wheelCircumference) * 60;
       const matchedRpm = Math.max(this.idleRpm, wheelRpm * currentGearRatio * this.finalDriveRatio);
@@ -211,7 +163,7 @@ export class MotorcyclePhysics {
       if (this.rpm >= this.redlineRpm && this.gear < 6) {
         this.gear++;
         this.clutchDisengagedTime = 0.12; // 120ms shift delay
-        this.rpm = Math.max(this.idleRpm + 1000, this.rpm * 0.72); // RPM drops after shift
+        this.rpm = Math.max(this.idleRpm + 1000, this.rpm * 0.72);
       } else if (this.rpm < 2800 && this.gear > 1 && this.forwardVelocity < 30) {
         this.gear--;
         this.clutchDisengagedTime = 0.08;
@@ -231,17 +183,18 @@ export class MotorcyclePhysics {
     this.lastDriveForce = driveForce;
 
     // 3. Resistance Forces
-    // Aerodynamic Drag = 0.5 * rho * Cd * A * v^2
     const airDrag = 0.5 * 1.225 * this.params.dragCoeff * Math.pow(this.forwardVelocity, 2);
     this.lastDragForce = airDrag;
 
-    // Rolling Resistance = C_rr * m * g
     const rollingResistance = 0.018 * this.params.chassisMass * 9.81;
 
-    // Engine Braking & Wheel Brakes
+    let surfaceGrip = this.params.tireGripAsphalt;
+    if (this.surfaceType === 'gravel') surfaceGrip = this.params.tireGripGravel;
+    else if (this.surfaceType === 'wet') surfaceGrip = this.params.tireGripWet;
+
     let brakingForce = 0;
     if (isBrake) {
-      brakingForce = 3800 * this.params.tireGripAsphalt;
+      brakingForce = 3800 * surfaceGrip;
     } else if (!isGas) {
       brakingForce = this.params.engineBraking * (this.rpm / 2000) * 18.0;
     }
@@ -252,7 +205,7 @@ export class MotorcyclePhysics {
 
     this.forwardVelocity = Math.max(0, this.forwardVelocity + accel * dt);
 
-    // Hard ceiling top speed (~170 km/h = ~47.2 m/s)
+    // Top speed cap (~170 km/h = ~47.5 m/s)
     const MAX_FORWARD_SPEED = 47.5;
     if (this.forwardVelocity > MAX_FORWARD_SPEED) {
       this.forwardVelocity = MAX_FORWARD_SPEED;
@@ -286,10 +239,7 @@ export class MotorcyclePhysics {
     this.rearSuspension.compression = Math.min(1.0, 0.45 + (this.wheeliePitch > 0.05 ? 0.35 : 0) + (isGas ? 0.15 : 0));
     this.frontSuspension.length = this.params.suspensionRestLength * (1 - this.frontSuspension.compression * 0.3);
     this.rearSuspension.length = this.params.suspensionRestLength * (1 - this.rearSuspension.compression * 0.3);
-    this.frontSuspension.contact = true;
-    this.rearSuspension.contact = true;
-
-    // Cannon World Step
-    this.world.step(dt);
+    this.frontSuspension.contact = !this.isAirborne;
+    this.rearSuspension.contact = !this.isAirborne;
   }
 }

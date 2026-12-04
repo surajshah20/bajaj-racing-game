@@ -1,7 +1,7 @@
-import React, { useRef, useMemo } from 'react';
+import { useRef, useEffect } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
-import { inputState } from './store';
+import { inputState, raceTelemetry, clearInputState } from './store';
 import { trackCurve, TRACK_LENGTH } from './trackPath';
 import { MotorcyclePhysics } from './physics';
 import { audioSystem } from './audio';
@@ -12,12 +12,23 @@ import ExhaustParticles from '../components/game/ExhaustParticles';
 import BikeVFX from '../components/game/BikeVFX';
 import { FrictionSparks } from './effects.jsx';
 
+// Module-level reusable scratch objects (zero per-frame GC allocations)
+const _upVector = new THREE.Vector3(0, 1, 0);
+const _rightVector = new THREE.Vector3();
+const _headingVector = new THREE.Vector3();
+const _lookAtTarget = new THREE.Vector3();
+const _rotMatrix = new THREE.Matrix4();
+const _tempPos = new THREE.Vector3();
+const _bikePosTmp = new THREE.Vector3();
+
 /**
  * Modular Motorcycle Entity (bike.jsx)
- * Unifies Cannon-es physics forward velocity, spline progression,
- * arcade lateral lane steering, rider animation, and camera tracking.
+ * Drives spline rail-racer progression using MotorcyclePhysics scalar velocity,
+ * writes 60 FPS telemetry to transient raceTelemetry (zero per-frame React re-renders),
+ * and updates Bike, Rider, Camera, Audio, and Collisions.
  */
 export function BikeEntity({
+  bikeRef: externalRef,
   selectedBike,
   gameState,
   setGameState,
@@ -31,19 +42,30 @@ export function BikeEntity({
   onStunt,
   cameraMode = 0,
   setScore,
-  setSpeedKmh,
-  setProgress,
   triggerFlash,
   stuntStatsRef,
   setIsAirborneState,
   setIsNitroState,
-  onTelemetryUpdate,
+  onPhysicsReady,
 }) {
-  const bikeGroup = useRef();
+  const bikeGroup = useRef(null);
   const brakeLightRef = useRef();
 
-  // Instantiate Cannon-es / Dynamics Physics Controller
-  const physics = useMemo(() => new MotorcyclePhysics(), []);
+  useEffect(() => {
+    if (externalRef) externalRef.current = bikeGroup.current;
+  }, [externalRef]);
+
+  // Instantiate Scalar Drivetrain & Suspension Physics Controller in a ref
+  const physicsRef = useRef(null);
+  if (physicsRef.current == null) {
+    physicsRef.current = new MotorcyclePhysics();
+  }
+
+  useEffect(() => {
+    if (onPhysicsReady && physicsRef.current) {
+      onPhysicsReady(physicsRef.current);
+    }
+  }, [onPhysicsReady]);
 
   // Track progress & state references
   const trackProgress = useRef(0);
@@ -55,6 +77,14 @@ export function BikeEntity({
   const verticalVelocity = useRef(0);
   const isAirborne = useRef(false);
   const isScraping = useRef(false);
+  const hornCooldown = useRef(0);
+  const raceElapsed = useRef(0);
+
+  // Edge-triggered React state guards
+  const prevNitro = useRef(false);
+  const prevAirborne = useRef(false);
+  const prevGear = useRef(1);
+  const gearShiftFlameTimer = useRef(0);
 
   // Collections memory
   const hitObstacles = useRef(new Set());
@@ -83,10 +113,33 @@ export function BikeEntity({
     gear: 1,
   });
 
-  useFrame((state, delta) => {
-    if (!bikeGroup.current) return;
+  // Clear inputs & reset transient telemetry when leaving PLAYING
+  useEffect(() => {
+    if (gameState !== 'PLAYING') {
+      clearInputState();
+    }
+    if (gameState === 'PAUSED') {
+      audioSystem.pause();
+    } else if (gameState === 'PLAYING') {
+      audioSystem.resume();
+    }
+    if (gameState === 'MENU' || gameState === 'COUNTDOWN') {
+      raceElapsed.current = 0;
+      raceTelemetry.raceTime = 0;
+      raceTelemetry.speedKmh = 0;
+      raceTelemetry.gear = 1;
+      raceTelemetry.rpm = 1200;
+      raceTelemetry.progress = 0;
+      prevNitro.current = false;
+      prevAirborne.current = false;
+    }
+  }, [gameState]);
 
-    // MENU ORBIT STATE
+  useFrame((state, delta) => {
+    const physics = physicsRef.current;
+    if (!bikeGroup.current || !physics) return;
+
+    // MENU ORBIT / COUNTDOWN GRID RESET
     if (gameState === 'MENU' || gameState === 'COUNTDOWN') {
       const startPt = trackCurve.getPointAt(0);
       if (gameState === 'MENU') {
@@ -99,16 +152,23 @@ export function BikeEntity({
         state.camera.lookAt(startPt.x, startPt.y + 1.2, startPt.z);
         state.camera.fov = 48;
         state.camera.updateProjectionMatrix();
+      } else {
+        // COUNTDOWN: frame behind bike on start grid
+        const tg = trackCurve.getTangentAt(0);
+        state.camera.position.set(
+          startPt.x - tg.x * 6.2,
+          startPt.y + 3.0,
+          startPt.z - tg.z * 6.2
+        );
+        state.camera.lookAt(startPt.x + tg.x * 24, startPt.y + 1.25, startPt.z + tg.z * 24);
       }
 
       bikeGroup.current.position.set(startPt.x, startPt.y + 0.02, startPt.z);
       const tg = trackCurve.getTangentAt(0);
-      const startRotMatrix = new THREE.Matrix4().lookAt(
-        startPt,
-        new THREE.Vector3().addVectors(startPt, tg),
-        new THREE.Vector3(0, 1, 0)
-      );
-      bikeGroup.current.quaternion.setFromRotationMatrix(startRotMatrix);
+      _lookAtTarget.addVectors(startPt, tg);
+      _rotMatrix.lookAt(startPt, _lookAtTarget, _upVector);
+      bikeGroup.current.quaternion.setFromRotationMatrix(_rotMatrix);
+
       trackProgress.current = 0;
       lateralOffset.current = 0;
       lateralVelocity.current = 0;
@@ -117,12 +177,17 @@ export function BikeEntity({
       verticalVelocity.current = 0;
       isAirborne.current = false;
       nitroTimer.current = 0;
+      crashTimer.current = 0;
+      hornCooldown.current = 0;
+      prevGear.current = 1;
+      gearShiftFlameTimer.current = 0;
+      bikeGroup.current.visible = true;
       hitObstacles.current.clear();
       nearMissedTraffic.current.clear();
       hitNitros.current.clear();
       hitRamps.current.clear();
       collectedCoins.current.clear();
-      physics.reset(startPt, bikeGroup.current.quaternion);
+      physics.reset();
       audioSystem.updateEngine(1200, 1, 0, false, false);
       return;
     }
@@ -138,46 +203,49 @@ export function BikeEntity({
       return;
     }
 
+    // Clamp delta to prevent time/physics jump when resuming from pause
+    const dt = Math.min(delta, 0.05);
+
+    // Stopwatch starts immediately at GO (PLAYING) and freezes when PAUSED
+    raceElapsed.current += dt;
+    raceTelemetry.raceTime = raceElapsed.current;
+
     if (crashTimer.current > 0) crashTimer.current -= delta;
+    if (hornCooldown.current > 0) hornCooldown.current -= delta;
     crashWobble.current = THREE.MathUtils.lerp(crashWobble.current, 0, Math.min(1, delta * 7));
 
-    // Nitro Timer
+    // Nitro Timer (edge-triggered React state)
     if (nitroTimer.current > 0) nitroTimer.current -= delta;
     const isNitro = nitroTimer.current > 0;
-    if (setIsNitroState) setIsNitroState(isNitro);
+    if (isNitro !== prevNitro.current) {
+      prevNitro.current = isNitro;
+      if (setIsNitroState) setIsNitroState(isNitro);
+    }
 
     // Speed & Acceleration Limits
     const baseTopSpeed = selectedBike.topSpeed || 48;
     const maxSpeed = isNitro ? (selectedBike.nitroTopSpeed || 72) : baseTopSpeed;
 
     // Run physics simulation step
-    physics.step(delta, inputState, {
-      getRoadSurfaceHeight: () => 0.02,
-    });
+    physics.step(delta, inputState);
+
+    // Gear-shift exhaust pop + brief exhaust flame
+    if (physics.gear !== prevGear.current) {
+      prevGear.current = physics.gear;
+      gearShiftFlameTimer.current = 0.2;
+      audioSystem.playGearShiftPop();
+    }
+    if (gearShiftFlameTimer.current > 0) {
+      gearShiftFlameTimer.current = Math.max(0, gearShiftFlameTimer.current - delta);
+    }
 
     const currentSpeed = physics.forwardVelocity;
     const speedRatio = Math.min(1.0, currentSpeed / maxSpeed);
 
-    // Send Telemetry for HUD / RPM gauge & Debug
-    if (onTelemetryUpdate) {
-      onTelemetryUpdate({
-        speedKmh: physics.speedKmh,
-        gear: physics.gear,
-        rpm: physics.rpm,
-        maxRpm: physics.maxRpm,
-        lean: physics.lean,
-        throttle: inputState.gas ? 1 : 0,
-        brake: inputState.brake ? 1 : 0,
-        steer: (inputState.right ? 1 : 0) - (inputState.left ? 1 : 0),
-        driveForce: Math.round(physics.lastDriveForce),
-        dragForce: Math.round(physics.lastDragForce),
-        torque: Math.round(physics.lastTorque),
-        wheelContact: physics.frontSuspension.contact,
-        suspensionLength: physics.frontSuspension.length.toFixed(2),
-        isNitro,
-      });
+    // Track statistics for podium recap
+    if (stuntStatsRef?.current && physics.speedKmh > stuntStatsRef.current.topSpeedKmh) {
+      stuntStatsRef.current.topSpeedKmh = physics.speedKmh;
     }
-    setSpeedKmh(physics.speedKmh);
 
     // Audio Engine Update
     audioSystem.updateEngine(physics.rpm, physics.gear, speedRatio, inputState.gas, inputState.brake);
@@ -185,13 +253,31 @@ export function BikeEntity({
     // Track Distance Progression
     const distanceMoved = currentSpeed * delta;
     trackProgress.current += distanceMoved / TRACK_LENGTH;
-    setProgress(Math.min(100, trackProgress.current * 100));
+
+    // Write 60 FPS Telemetry to Transient Store (ZERO React re-renders)
+    raceTelemetry.speedKmh = physics.speedKmh;
+    raceTelemetry.gear = physics.gear;
+    raceTelemetry.rpm = physics.rpm;
+    raceTelemetry.maxRpm = physics.maxRpm;
+    raceTelemetry.lean = physics.lean;
+    raceTelemetry.throttle = inputState.gas ? 1 : 0;
+    raceTelemetry.brake = inputState.brake ? 1 : 0;
+    raceTelemetry.steer = (inputState.right ? 1 : 0) - (inputState.left ? 1 : 0);
+    raceTelemetry.driveForce = Math.round(physics.lastDriveForce);
+    raceTelemetry.dragForce = Math.round(physics.lastDragForce);
+    raceTelemetry.torque = Math.round(physics.lastTorque);
+    raceTelemetry.wheelContact = physics.frontSuspension.contact;
+    raceTelemetry.suspensionLength = physics.frontSuspension.length.toFixed(2);
+    raceTelemetry.isNitro = isNitro;
+    raceTelemetry.nitroRatio = isNitro ? Math.min(1, nitroTimer.current / 3.5) : 0;
+    raceTelemetry.progress = Math.min(100, trackProgress.current * 100);
+    raceTelemetry.drawCalls = state.gl.info.render.calls;
 
     // Spline Position
     const safeT = trackProgress.current % 1.0;
     const pointOnCurve = trackCurve.getPointAt(safeT);
     const tangent = trackCurve.getTangentAt(safeT);
-    const rightVector = new THREE.Vector3(-tangent.z, 0, tangent.x).normalize();
+    _rightVector.set(-tangent.z, 0, tangent.x).normalize();
 
     // Direct Arcade Steering
     let steerInput = 0;
@@ -201,17 +287,26 @@ export function BikeEntity({
     const agility = (selectedBike.handling || 88) / 88;
     const maxLateralSpeed = 13.0 * agility;
 
+    // Weighty lateral acceleration & damping, with extra counter-steer snap for dodging traffic
     if (steerInput !== 0) {
       const targetLateralVel = steerInput * maxLateralSpeed;
+      const isCounterSteering = steerInput * lateralVelocity.current < 0;
+      const accelRate = (isCounterSteering ? 16.0 : 11.5) * agility;
       lateralVelocity.current = THREE.MathUtils.lerp(
         lateralVelocity.current,
         targetLateralVel,
-        Math.min(1.0, delta * 22.0 * agility)
+        Math.min(1.0, delta * accelRate)
       );
     } else {
-      const frictionDecel = 9.0 + currentSpeed * 0.08;
-      const sign = Math.sign(lateralVelocity.current);
-      lateralVelocity.current = sign * Math.max(0, Math.abs(lateralVelocity.current) - frictionDecel * delta);
+      const dampRate = 9.5 + currentSpeed * 0.05;
+      lateralVelocity.current = THREE.MathUtils.lerp(
+        lateralVelocity.current,
+        0,
+        Math.min(1.0, delta * dampRate)
+      );
+      if (Math.abs(lateralVelocity.current) < 0.05) {
+        lateralVelocity.current = 0;
+      }
     }
 
     lateralOffset.current += lateralVelocity.current * delta;
@@ -244,7 +339,7 @@ export function BikeEntity({
     currentLean.current = THREE.MathUtils.lerp(currentLean.current, targetLean, Math.min(1.0, delta * 12.0));
     isScraping.current = Math.abs(currentLean.current) > 0.42 && currentSpeed > 15;
 
-    // Vertical Airtime / Stunt ramps
+    // Vertical Airtime / Stunt ramps (edge-triggered React state)
     if (isAirborne.current) {
       verticalVelocity.current -= 28.0 * delta;
       verticalOffset.current += verticalVelocity.current * delta;
@@ -253,7 +348,11 @@ export function BikeEntity({
         verticalOffset.current = 0;
         verticalVelocity.current = 0;
         isAirborne.current = false;
-        if (setIsAirborneState) setIsAirborneState(false);
+        physics.isAirborne = false;
+        if (prevAirborne.current !== false) {
+          prevAirborne.current = false;
+          if (setIsAirborneState) setIsAirborneState(false);
+        }
         audioSystem.playLandThud();
         racingCamera.triggerImpactShake(0.3);
 
@@ -267,19 +366,22 @@ export function BikeEntity({
         }
       }
     } else {
-      // Check Mega Ramps
+      _bikePosTmp.set(
+        pointOnCurve.x + _rightVector.x * lateralOffset.current,
+        pointOnCurve.y + 0.02,
+        pointOnCurve.z + _rightVector.z * lateralOffset.current
+      );
       megaRamps.forEach((ramp, idx) => {
         if (!hitRamps.current.has(idx)) {
-          const rampPos = new THREE.Vector3(ramp.x, ramp.y, ramp.z);
-          const currentBikePos = new THREE.Vector3(
-            pointOnCurve.x + rightVector.x * lateralOffset.current,
-            pointOnCurve.y + 0.02,
-            pointOnCurve.z + rightVector.z * lateralOffset.current
-          );
-          if (currentBikePos.distanceTo(rampPos) < 3.4 && currentSpeed > 10) {
+          _tempPos.set(ramp.x, ramp.y, ramp.z);
+          if (_bikePosTmp.distanceTo(_tempPos) < 3.4 && currentSpeed > 10) {
             hitRamps.current.add(idx);
             isAirborne.current = true;
-            if (setIsAirborneState) setIsAirborneState(true);
+            physics.isAirborne = true;
+            if (prevAirborne.current !== true) {
+              prevAirborne.current = true;
+              if (setIsAirborneState) setIsAirborneState(true);
+            }
             verticalVelocity.current = 15.0 + speedRatio * 12.0;
             nitroTimer.current = 3.5;
             audioSystem.playAirtimeJump();
@@ -288,12 +390,13 @@ export function BikeEntity({
         }
       });
     }
+    raceTelemetry.isAirborne = isAirborne.current;
 
     // Static Coins Pick-ups
     collectibles.forEach((item, index) => {
       if (!collectedCoins.current.has(index) && !item.collected) {
-        const dist = bikeGroup.current.position.distanceTo(new THREE.Vector3(item.x, (item.y || 0) + 0.6, item.z));
-        if (dist < 2.4) {
+        _tempPos.set(item.x, (item.y || 0) + 0.6, item.z);
+        if (bikeGroup.current.position.distanceTo(_tempPos) < 2.4) {
           collectedCoins.current.add(index);
           item.collected = true;
           setScore((prev) => prev + 250);
@@ -306,8 +409,8 @@ export function BikeEntity({
     // Nitro Booster Pads
     nitroPads.forEach((pad, index) => {
       if (!hitNitros.current.has(index)) {
-        const dist = bikeGroup.current.position.distanceTo(new THREE.Vector3(pad.x, pad.y || 0, pad.z));
-        if (dist < 2.8) {
+        _tempPos.set(pad.x, pad.y || 0, pad.z);
+        if (bikeGroup.current.position.distanceTo(_tempPos) < 2.8) {
           hitNitros.current.add(index);
           nitroTimer.current = 3.2;
           audioSystem.playNitro();
@@ -317,41 +420,63 @@ export function BikeEntity({
 
     // Update Bike Position
     const wheelieLift = Math.max(0, physics.wheeliePitch) * 0.45;
-    bikeGroup.current.position.x = pointOnCurve.x + rightVector.x * lateralOffset.current;
+    bikeGroup.current.position.x = pointOnCurve.x + _rightVector.x * lateralOffset.current;
     bikeGroup.current.position.y = pointOnCurve.y + 0.02 + verticalOffset.current + wheelieLift;
-    bikeGroup.current.position.z = pointOnCurve.z + rightVector.z * lateralOffset.current;
+    bikeGroup.current.position.z = pointOnCurve.z + _rightVector.z * lateralOffset.current;
 
     // Heading Orientation
     const steerYaw = (lateralVelocity.current / maxLateralSpeed) * 0.28;
-    const headingVector = new THREE.Vector3()
+    _headingVector
       .copy(tangent)
       .multiplyScalar(Math.cos(steerYaw))
-      .addScaledVector(rightVector, Math.sin(steerYaw))
+      .addScaledVector(_rightVector, Math.sin(steerYaw))
       .normalize();
 
-    const rotMatrix = new THREE.Matrix4().lookAt(
-      bikeGroup.current.position,
-      new THREE.Vector3().addVectors(bikeGroup.current.position, headingVector),
-      new THREE.Vector3(0, 1, 0)
-    );
-    bikeGroup.current.quaternion.setFromRotationMatrix(rotMatrix);
+    _lookAtTarget.addVectors(bikeGroup.current.position, _headingVector);
+    _rotMatrix.lookAt(bikeGroup.current.position, _lookAtTarget, _upVector);
+    bikeGroup.current.quaternion.setFromRotationMatrix(_rotMatrix);
     const wobbleZ = Math.sin(state.clock.elapsedTime * 34) * crashWobble.current;
     bikeGroup.current.rotateZ(currentLean.current + wobbleZ);
     bikeGroup.current.rotateX(physics.wheeliePitch + physics.stoppiePitch);
 
-    // Moving Traffic Collisions & Near-Misses
-    if (trafficRef?.current) {
+    // Brief visual blink during post-hit invulnerability window
+    if (crashTimer.current > 0) {
+      bikeGroup.current.visible = Math.floor(crashTimer.current * 14) % 2 === 0;
+    } else {
+      bikeGroup.current.visible = true;
+    }
+
+    // Moving Traffic Collisions & Near-Misses (oriented to vehicle dimensions + road tangent)
+    if (trafficRef?.current && verticalOffset.current < 2.2) {
+      const bx = bikeGroup.current.position.x;
+      const bz = bikeGroup.current.position.z;
+
       trafficRef.current.forEach((veh) => {
-        const dist = bikeGroup.current.position.distanceTo(new THREE.Vector3(veh.x, veh.y, veh.z));
-        if (dist < 2.4 && crashTimer.current <= 0) {
-          crashTimer.current = 1.2;
-          physics.forwardVelocity = Math.max(4, physics.forwardVelocity * 0.30);
-          crashWobble.current = 0.45;
-          setScore((prev) => Math.max(0, prev - 500));
-          audioSystem.playCrash();
-          racingCamera.triggerImpactShake(0.6);
-          triggerFlash();
-        } else if (dist <= 4.2 && currentSpeed > 12 && !nearMissedTraffic.current.has(veh.id)) {
+        const dx = bx - veh.x;
+        const dz = bz - veh.z;
+        const longDist = Math.abs(dx * tangent.x + dz * tangent.z);
+        const latDist = Math.abs(dx * _rightVector.x + dz * _rightVector.z);
+
+        const halfW = veh.type === 'bus' ? 1.45 : veh.type === 'micro' ? 1.15 : 1.05;
+        const halfL = veh.type === 'bus' ? 4.8 : veh.type === 'micro' ? 2.5 : 2.2;
+
+        if (latDist < halfW && longDist < halfL) {
+          if (crashTimer.current <= 0) {
+            crashTimer.current = 1.4;
+            physics.forwardVelocity = Math.max(4, physics.forwardVelocity * 0.30);
+            crashWobble.current = 0.45;
+            setScore((prev) => Math.max(0, prev - 500));
+            audioSystem.playCrash();
+            racingCamera.triggerImpactShake(0.65);
+            triggerFlash();
+          }
+        } else if (
+          latDist < halfW + 1.6 &&
+          longDist < halfL + 1.2 &&
+          currentSpeed > 12 &&
+          crashTimer.current <= 0 &&
+          !nearMissedTraffic.current.has(veh.id)
+        ) {
           nearMissedTraffic.current.add(veh.id);
           setTimeout(() => nearMissedTraffic.current.delete(veh.id), 3000);
           setScore((prev) => prev + 150);
@@ -359,18 +484,19 @@ export function BikeEntity({
           if (onNearMiss) onNearMiss();
           if (stuntStatsRef?.current) stuntStatsRef.current.nearMissCount += 1;
           if (onStunt) {
-            onStunt({ type: 'nearmiss', title: '⚡ TRAFFIC SLALOM!', points: 150 });
+            onStunt({ type: 'nearmiss', title: 'NEAR MISS', points: 150 });
           }
         }
       });
     }
 
-    // Static Barricade Obstacles
+    // Static Barricade Obstacles (respects post-hit invulnerability window)
     obstacles.forEach((obs, index) => {
-      if (!hitObstacles.current.has(index)) {
-        const dist = bikeGroup.current.position.distanceTo(new THREE.Vector3(obs.x, obs.y || 0, obs.z));
-        if (dist < 1.9) {
+      if (!hitObstacles.current.has(index) && crashTimer.current <= 0) {
+        _tempPos.set(obs.x, obs.y || 0, obs.z);
+        if (bikeGroup.current.position.distanceTo(_tempPos) < 1.9) {
           hitObstacles.current.add(index);
+          crashTimer.current = 1.4;
           physics.forwardVelocity = Math.max(5, physics.forwardVelocity * 0.38);
           crashWobble.current = 0.35;
           setScore((prev) => Math.max(0, prev - 400));
@@ -386,9 +512,10 @@ export function BikeEntity({
       brakeLightRef.current.material.emissiveIntensity = inputState.brake ? 6.5 : 0.8;
     }
 
-    // Horn interaction
-    if (inputState.horn) {
+    // Horn interaction with 0.6s cooldown
+    if (inputState.horn && hornCooldown.current <= 0) {
       audioSystem.playHorn();
+      hornCooldown.current = 0.6;
     }
 
     // Camera Spring-Arm Update
@@ -397,12 +524,13 @@ export function BikeEntity({
       state.camera,
       bikeGroup.current.position,
       tangent,
-      rightVector,
+      _rightVector,
       speedRatio,
       currentLean.current,
       isAirborne.current,
       verticalOffset.current,
-      delta
+      delta,
+      isNitro
     );
 
     // Update ProceduralBike & Rider State Ref
@@ -416,20 +544,19 @@ export function BikeEntity({
     bikeStateRef.current.rearCompression = physics.rearSuspension.compression;
     bikeStateRef.current.isWheelie = physics.wheeliePitch > 0.08;
     bikeStateRef.current.isNitro = isNitro;
+    bikeStateRef.current.isShiftFlame = gearShiftFlameTimer.current > 0;
     bikeStateRef.current.isAirborne = isAirborne.current;
     bikeStateRef.current.isScraping = isScraping.current;
   });
 
   return (
     <group ref={bikeGroup} position={[0, 0, 0]}>
-      {/* Articulated 3D Motorcycle (spinning spoked wheels, steering fork, working suspension) */}
       <ProceduralBike
         bikeStateRef={bikeStateRef}
         accentColor={selectedBike.color}
         brakeLightRef={brakeLightRef}
       />
 
-      {/* 3D Realistic Racer Character firmly seated on saddle */}
       <Rider
         bikeStateRef={bikeStateRef}
         accentColor={selectedBike.color}
@@ -438,14 +565,9 @@ export function BikeEntity({
         rotation={[0, Math.PI, 0]}
       />
 
-      {/* Exhaust Particles & Blue Nitro Flames */}
-      <ExhaustParticles bikeRef={bikeGroup} bikeStateRef={bikeStateRef} />
-
-      {/* Neon Underglow & Skid Smoke */}
-      <BikeVFX bikeRef={bikeGroup} bikeStateRef={bikeStateRef} accentColor={selectedBike.color} />
-
-      {/* Friction Sparks on Scraping Hard Lean */}
-      <FrictionSparks position={[0, 0.15, 0.8]} active={isScraping.current} />
+      <ExhaustParticles bikeRef={bikeGroup} bikeStateRef={bikeStateRef} gameState={gameState} />
+      <BikeVFX bikeRef={bikeGroup} bikeStateRef={bikeStateRef} accentColor={selectedBike.color} gameState={gameState} />
+      <FrictionSparks position={[0, 0.15, 0.8]} bikeStateRef={bikeStateRef} />
     </group>
   );
 }

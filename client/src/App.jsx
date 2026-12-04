@@ -1,6 +1,6 @@
 import { Canvas } from '@react-three/fiber';
 import { useMemo, useState, useEffect, useRef } from 'react';
-import { inputState, engineAudio } from './utils/store';
+import { inputState, engineAudio, raceTelemetry, clearInputState } from './utils/store';
 import PlayerBike from './components/game/PlayerBike';
 import NitroPads from './components/game/NitroPads';
 import Collectibles from './components/game/Collectibles';
@@ -8,15 +8,12 @@ import MegaRamps from './components/game/MegaRamps';
 import { STATIC_MEGA_RAMPS } from './utils/stuntConfig';
 import TrafficVehicles from './components/game/TrafficVehicles';
 import { GameHUD } from './utils/hud.jsx';
-import { RadialSpeedShader } from './utils/effects.jsx';
 import { GameWorld } from './utils/world.jsx';
 import SpeedLines from './components/ui/SpeedLines';
 import MainMenu from './components/ui/MainMenu';
 import { trackCurve } from './utils/trackPath';
 import { BAJAJ_BIKES } from './utils/bikeConfig';
 import * as THREE from 'three';
-
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://bajaj-racing-game.onrender.com';
 
 function createRng(seed) {
   let s = seed % 2147483647;
@@ -80,31 +77,60 @@ export default function App() {
   const [countdownSequence, setCountdownSequence] = useState('3');
   const [score, setScore] = useState(0);
   const [coinsCollected, setCoinsCollected] = useState(0);
-  const [speedKmh, setSpeedKmh] = useState(0);
   const [progress, setProgress] = useState(0);
   const [isFlashing, setIsFlashing] = useState(false);
   const [showGhost, setShowGhost] = useState(true);
-  const [voucherCode, setVoucherCode] = useState(null);
-  const [cameraMode, setCameraMode] = useState(0); // 0: Chase, 1: Close, 2: Far
-  const [raceTime, setRaceTime] = useState(0);
+  const [cameraMode, setCameraMode] = useState(0); // 0: Chase, 1: Close, 2: Far, 3: Helmet
   const [nearMissActive, setNearMissActive] = useState(false);
-  const [showTouchControls, setShowTouchControls] = useState(
-    () => typeof window !== 'undefined' && (window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window)
+  const isTouchDevice = useMemo(
+    () => typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches,
+    []
   );
 
   // ROBLOX ARCADE STUNT SYSTEM STATE
   const [currentStunt, setCurrentStunt] = useState(null);
   const [comboMultiplier, setComboMultiplier] = useState(1);
-  const [isAirborne, setIsAirborne] = useState(false);
-  const [isNitro, setIsNitro] = useState(false);
-  const [telemetry, setTelemetry] = useState({});
   const [showDebug, setShowDebug] = useState(false);
+  const [raceId, setRaceId] = useState(0);
+  const [pauseSettingsOpen, setPauseSettingsOpen] = useState(false);
+  const [sfxVolume, setSfxVolume] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('bajaj_audio_settings') || '{}');
+      return typeof saved.sfxVolume === 'number' ? saved.sfxVolume : 80;
+    } catch {
+      return 80;
+    }
+  });
+  const [musicVolume, setMusicVolume] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('bajaj_audio_settings') || '{}');
+      return typeof saved.musicVolume === 'number' ? saved.musicVolume : 50;
+    } catch {
+      return 50;
+    }
+  });
+  const [audioMuted, setAudioMuted] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('bajaj_audio_settings') || '{}');
+      return !!saved.muted;
+    } catch {
+      return false;
+    }
+  });
+  const [bestLapInfo, setBestLapInfo] = useState({ lapTime: 0, bestTime: null, isNewBest: false });
   const [finalStuntStats, setFinalStuntStats] = useState({
     topSpeedKmh: 0,
     airtimeTotal: 0,
     longestWheelie: 0,
     ringsCollected: 0,
     nearMissCount: 0,
+  });
+
+  const physicsInstanceRef = useRef(null);
+  const renderCountRef = useRef(0);
+
+  useEffect(() => {
+    renderCountRef.current += 1;
   });
 
   const stuntStatsRef = useRef({
@@ -142,7 +168,7 @@ export default function App() {
 
   // Shared with <Atmosphere> so the sun's shadow tracks the bike
   const bikeRef = useRef();
-  const shadowSize = window.matchMedia('(pointer: coarse)').matches ? 1024 : 2048;
+  const shadowSize = 1024;
 
   const obstacles = STATIC_OBSTACLES;
   const nitroPads = STATIC_NITRO_PADS;
@@ -152,29 +178,105 @@ export default function App() {
     []
   );
 
-  const [hasStartedDriving, setHasStartedDriving] = useState(false);
-
-  // Live stopwatch during PLAYING (starts only after player gives first throttle input)
+  // Clear inputState whenever not PLAYING; poll slow HUD progress at ~10 Hz & track App re-renders/sec
   useEffect(() => {
-    let interval;
-    if (gameState === 'PLAYING') {
-      let start = null;
-      interval = setInterval(() => {
-        if (inputState.gas && !start) {
-          start = performance.now();
-          setHasStartedDriving(true);
-        }
-        if (start) {
-          setRaceTime((performance.now() - start) / 1000);
-        }
-      }, 50);
-    } else {
-      setHasStartedDriving(false);
+    if (gameState !== 'PLAYING') {
+      clearInputState();
     }
+    if (gameState !== 'PLAYING') return;
+
+    let lastProgress = -1;
+    let lastRenderCount = renderCountRef.current;
+    let lastSampleTime = performance.now();
+
+    const interval = setInterval(() => {
+      const nextProgress = raceTelemetry.progress;
+      if (Math.abs(nextProgress - lastProgress) >= 0.1) {
+        lastProgress = nextProgress;
+        setProgress(nextProgress);
+      }
+
+      const now = performance.now();
+      if (now - lastSampleTime >= 1000) {
+        const diff = renderCountRef.current - lastRenderCount;
+        raceTelemetry.appRendersPerSec = Math.round((diff * 1000) / (now - lastSampleTime));
+        lastRenderCount = renderCountRef.current;
+        lastSampleTime = now;
+      }
+    }, 100);
+
     return () => clearInterval(interval);
   }, [gameState]);
 
-  // Capture final stunt stats snapshot on finish
+  const resetRaceAndGo = (targetState) => {
+    clearInputState();
+    engineAudio.stop();
+    if (stuntTimeoutRef.current) clearTimeout(stuntTimeoutRef.current);
+    if (comboResetTimeoutRef.current) clearTimeout(comboResetTimeoutRef.current);
+
+    collectibles.forEach((c) => { c.collected = false; });
+    megaRamps.forEach((r) => { if (r.ring) r.ring.collected = false; });
+
+    stuntStatsRef.current = {
+      topSpeedKmh: 0,
+      airtimeTotal: 0,
+      longestWheelie: 0,
+      ringsCollected: 0,
+      nearMissCount: 0,
+    };
+
+    raceTelemetry.speedKmh = 0;
+    raceTelemetry.gear = 1;
+    raceTelemetry.rpm = 1200;
+    raceTelemetry.progress = 0;
+    raceTelemetry.raceTime = 0;
+    raceTelemetry.isNitro = false;
+    raceTelemetry.isAirborne = false;
+
+    setScore(0);
+    setCoinsCollected(0);
+    setProgress(0);
+    setCountdownSequence('3');
+    setShowGhost(true);
+    setCurrentStunt(null);
+    setComboMultiplier(1);
+    setNearMissActive(false);
+    setPauseSettingsOpen(false);
+    setBestLapInfo({ lapTime: 0, bestTime: null, isNewBest: false });
+    setRaceId((id) => id + 1);
+    setGameState(targetState);
+  };
+
+  // Sync audio settings with engineAudio & localStorage
+  useEffect(() => {
+    engineAudio.setSfxVolume(sfxVolume / 100);
+    engineAudio.setMusicVolume(musicVolume / 100);
+    engineAudio.setMuted(audioMuted);
+    try {
+      localStorage.setItem(
+        'bajaj_audio_settings',
+        JSON.stringify({ sfxVolume, musicVolume, muted: audioMuted })
+      );
+    } catch { /* ignore storage errors */ }
+  }, [sfxVolume, musicVolume, audioMuted]);
+
+  // Sync audio playback with race gameState (pause/resume/stop)
+  useEffect(() => {
+    if (gameState === 'PLAYING') {
+      engineAudio.init();
+      engineAudio.setSfxVolume(sfxVolume / 100);
+      engineAudio.setMusicVolume(musicVolume / 100);
+      engineAudio.setMuted(audioMuted);
+      engineAudio.resume();
+      engineAudio.startMusic();
+    } else if (gameState === 'PAUSED') {
+      engineAudio.pause();
+    } else if (gameState === 'MENU' || gameState === 'FINISHED' || gameState === 'COUNTDOWN') {
+      engineAudio.stop();
+    }
+  }, [gameState, sfxVolume, musicVolume, audioMuted]);
+
+  // Capture final stunt stats & localStorage best lap on finish
   useEffect(() => {
     if (gameState === 'FINISHED') {
       const stats = stuntStatsRef.current;
@@ -185,8 +287,28 @@ export default function App() {
         ringsCollected: stats.ringsCollected,
         nearMissCount: stats.nearMissCount,
       });
+
+      const lapTime = raceTelemetry.raceTime;
+      const storageKey = `bajaj_best_lap_${selectedBike.id}`;
+      let prevBest = null;
+      try {
+        const raw = localStorage.getItem(storageKey);
+        if (raw) {
+          const parsed = parseFloat(raw);
+          if (!Number.isNaN(parsed) && parsed > 0) prevBest = parsed;
+        }
+      } catch { /* ignore storage errors */ }
+
+      const isNewBest = lapTime > 0 && (prevBest === null || lapTime < prevBest);
+      const bestTime = isNewBest ? lapTime : prevBest;
+      if (isNewBest) {
+        try {
+          localStorage.setItem(storageKey, lapTime.toFixed(2));
+        } catch { /* ignore storage errors */ }
+      }
+      setBestLapInfo({ lapTime, bestTime, isNewBest });
     }
-  }, [gameState]);
+  }, [gameState, selectedBike.id]);
 
   useEffect(() => {
     let timer;
@@ -198,6 +320,8 @@ export default function App() {
         if (step < sequence.length) {
           setCountdownSequence(sequence[step]);
         } else {
+          engineAudio.init();
+          engineAudio.resume();
           setGameState('PLAYING');
           setTimeout(() => setShowGhost(false), 4000);
           clearInterval(timer);
@@ -207,13 +331,27 @@ export default function App() {
     return () => clearInterval(timer);
   }, [gameState]);
 
-  // KEYBOARD CONTROLS (WASD / Arrows + Space/Shift for Wheelie + H for Horn + C for Camera)
+  // KEYBOARD CONTROLS (WASD / Arrows + Space/Shift for Wheelie + H for Horn + C for Camera + Esc for Pause)
   useEffect(() => {
     const down = (e) => {
+      if (e.key === 'Escape') {
+        if (gameState === 'PLAYING') {
+          setPauseSettingsOpen(false);
+          setGameState('PAUSED');
+          return;
+        }
+        if (gameState === 'PAUSED') {
+          setPauseSettingsOpen(false);
+          engineAudio.resume();
+          setGameState('PLAYING');
+          return;
+        }
+      }
       if (e.key === 'c' || e.key === 'C') {
         setCameraMode((prev) => (prev + 1) % 4);
       }
       if (e.key === '`' || e.key === '~' || e.key === 'F1') {
+        e.preventDefault();
         setShowDebug((prev) => !prev);
       }
       if (gameState !== 'PLAYING') return;
@@ -252,13 +390,6 @@ export default function App() {
     if (navigator.vibrate) navigator.vibrate(15);
   };
 
-  const getRewardTier = (finalScore) => {
-    if (finalScore >= 10000) return 'Premium Merchandise';
-    if (finalScore >= 7000) return '20% Service Voucher';
-    if (finalScore >= 4000) return 'Bajaj Keyring';
-    return 'Participation Badge';
-  };
-
   return (
     <>
       <div
@@ -290,92 +421,71 @@ export default function App() {
           }}
         />
 
-        {/* Speed Vignette Overlay */}
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            pointerEvents: 'none',
-            zIndex: 6,
-            background: 'radial-gradient(circle, transparent 40%, rgba(0,0,0,0.45) 100%)',
-            opacity: Math.min(1, speedKmh / 140),
-            transition: 'opacity 0.15s',
-          }}
-        />
-
         {/* HIGH-OCTANE ANIME RADIAL SPEED LINES */}
-        {gameState === 'PLAYING' && (
-          <SpeedLines speedKmh={speedKmh} isNitro={isNitro} isAirborne={isAirborne} />
-        )}
+        {gameState === 'PLAYING' && <SpeedLines />}
 
         {/* PREMIUM MAIN MENU & 3D GARAGE SHOWROOM */}
         {gameState === 'MENU' && (
           <MainMenu
             selectedBike={selectedBike}
             setSelectedBike={setSelectedBike}
-            onStartRace={() => {
-              setScore(0);
-              setCoinsCollected(0);
-              setGameState('COUNTDOWN');
-            }}
+            onStartRace={() => resetRaceAndGo('COUNTDOWN')}
           />
         )}
 
-        {/* IN-GAME RACE HUD (Tachometer, minimap, combo, stopwatch, lil-gui) */}
+        {/* IN-GAME RACE HUD (DOM-ref 60fps speedometer, 10Hz minimap, lil-gui) */}
         {(gameState === 'PLAYING' || gameState === 'PAUSED') && (
           <GameHUD
             progress={progress}
-            speedKmh={speedKmh}
             score={score}
             coinsCollected={coinsCollected}
-            raceTime={raceTime}
             nearMissActive={nearMissActive}
             cameraMode={cameraMode}
             setCameraMode={setCameraMode}
             gameState={gameState}
             setGameState={setGameState}
-            showTouchControls={showTouchControls}
-            setShowTouchControls={setShowTouchControls}
+            showTouchControls={isTouchDevice}
             currentStunt={currentStunt}
             comboMultiplier={comboMultiplier}
-            telemetry={telemetry}
             showDebug={showDebug}
+            selectedBikeId={selectedBike.id}
+            onPhysicsParamsChange={(params) => physicsInstanceRef.current?.setParams(params)}
           />
         )}
 
-        {/* 3D Canvas */}
-        <Canvas shadows={{ type: THREE.PCFShadowMap }} dpr={[1, 1.75]} camera={{ fov: 56, near: 0.1, far: 4500 }}>
-          <GameWorld followRef={bikeRef} shadowSize={shadowSize} obstacles={obstacles} />
+        {/* 3D Race Canvas (mounted during active race states; MENU has its own studio canvas) */}
+        {gameState !== 'MENU' && (
+          <Canvas key={`race-canvas-${raceId}`} shadows={{ type: THREE.PCFShadowMap }} dpr={[1, 1.75]} camera={{ fov: 56, near: 0.1, far: 4500 }}>
+            <GameWorld followRef={bikeRef} shadowSize={shadowSize} obstacles={obstacles} />
 
-          <NitroPads pads={nitroPads} />
-          <Collectibles items={collectibles} />
-          <MegaRamps ramps={megaRamps} />
-          <TrafficVehicles trafficRef={trafficRef} />
+            <NitroPads pads={nitroPads} />
+            <Collectibles items={collectibles} />
+            <MegaRamps ramps={megaRamps} />
+            <TrafficVehicles trafficRef={trafficRef} gameState={gameState} />
 
-          <PlayerBike
-            bikeRef={bikeRef}
-            selectedBike={selectedBike}
-            gameState={gameState}
-            setGameState={setGameState}
-            obstacles={obstacles}
-            nitroPads={nitroPads}
-            collectibles={collectibles}
-            megaRamps={megaRamps}
-            trafficRef={trafficRef}
-            onCollectCoin={() => setCoinsCollected((c) => c + 1)}
-            onNearMiss={triggerNearMiss}
-            onStunt={handleStunt}
-            cameraMode={cameraMode}
-            setScore={setScore}
-            setSpeedKmh={setSpeedKmh}
-            setProgress={setProgress}
-            triggerFlash={triggerFlash}
-            stuntStatsRef={stuntStatsRef}
-            setIsAirborneState={setIsAirborne}
-            setIsNitroState={setIsNitro}
-            onTelemetryUpdate={setTelemetry}
-          />
-        </Canvas>
+            <PlayerBike
+              bikeRef={bikeRef}
+              selectedBike={selectedBike}
+              gameState={gameState}
+              setGameState={setGameState}
+              obstacles={obstacles}
+              nitroPads={nitroPads}
+              collectibles={collectibles}
+              megaRamps={megaRamps}
+              trafficRef={trafficRef}
+              onCollectCoin={() => setCoinsCollected((c) => c + 1)}
+              onNearMiss={triggerNearMiss}
+              onStunt={handleStunt}
+              cameraMode={cameraMode}
+              setScore={setScore}
+              triggerFlash={triggerFlash}
+              stuntStatsRef={stuntStatsRef}
+              onPhysicsReady={(p) => {
+                physicsInstanceRef.current = p;
+              }}
+            />
+          </Canvas>
+        )}
 
         {/* COUNTDOWN OVERLAY */}
         {gameState === 'COUNTDOWN' && (
@@ -409,61 +519,205 @@ export default function App() {
           </div>
         )}
 
-        {/* PAUSE MENU OVERLAY */}
+        {/* PAUSE MENU OVERLAY (Esc / Pause Button) */}
         {gameState === 'PAUSED' && (
           <div
             style={{
               position: 'absolute',
               inset: 0,
-              backgroundColor: 'rgba(0,0,0,0.85)',
+              background: 'rgba(8, 10, 13, 0.84)',
+              backdropFilter: 'blur(10px)',
               display: 'flex',
               flexDirection: 'column',
               justifyContent: 'center',
               alignItems: 'center',
               zIndex: 30,
+              fontFamily: 'var(--font-ui)',
             }}
           >
-            <h1 style={{ color: 'white', fontSize: '44px', margin: '0 0 20px 0', letterSpacing: '2px' }}>PAUSED</h1>
-            <button
-              onClick={() => {
-                setGameState('PLAYING');
-                if (engineAudio.ctx) engineAudio.ctx.resume();
-              }}
+            <div
               style={{
-                padding: '14px 44px',
-                fontSize: '22px',
-                cursor: 'pointer',
-                borderRadius: '8px',
-                background: '#34c759',
-                color: 'white',
-                border: 'none',
-                fontWeight: 'bold',
-                boxShadow: '0 4px 15px rgba(52,199,89,0.4)',
+                width: '340px',
+                maxWidth: '90vw',
+                background: 'var(--surface)',
+                border: '1px solid var(--border)',
+                borderRadius: 'var(--radius)',
+                padding: 'var(--space-3)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 'var(--space-2)',
               }}
             >
-              ▶ RESUME
-            </button>
+              <h1
+                style={{
+                  margin: 0,
+                  fontFamily: 'var(--font-display)',
+                  fontSize: '28px',
+                  fontWeight: 700,
+                  letterSpacing: '1.2px',
+                  textTransform: 'uppercase',
+                  color: 'var(--text-primary)',
+                  textAlign: 'center',
+                }}
+              >
+                Paused
+              </h1>
+
+              {!pauseSettingsOpen ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1)' }}>
+                  <button
+                    type="button"
+                    className="garage-btn garage-btn-primary"
+                    onClick={() => {
+                      engineAudio.resume();
+                      setGameState('PLAYING');
+                    }}
+                  >
+                    Resume
+                  </button>
+                  <button
+                    type="button"
+                    className="garage-btn garage-btn-secondary"
+                    onClick={() => resetRaceAndGo('COUNTDOWN')}
+                  >
+                    Restart
+                  </button>
+                  <button
+                    type="button"
+                    className="garage-btn garage-btn-secondary"
+                    onClick={() => setPauseSettingsOpen(true)}
+                  >
+                    Settings
+                  </button>
+                  <button
+                    type="button"
+                    className="garage-btn garage-btn-ghost"
+                    onClick={() => resetRaceAndGo('MENU')}
+                  >
+                    Quit to Garage
+                  </button>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>SFX Volume</span>
+                    <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                      {audioMuted ? 'Muted' : `${sfxVolume}%`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    value={sfxVolume}
+                    onChange={(e) => setSfxVolume(Number(e.target.value))}
+                    style={{ accentColor: 'var(--accent)', width: '100%', cursor: 'pointer' }}
+                  />
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>Music Volume</span>
+                    <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                      {audioMuted ? 'Muted' : `${musicVolume}%`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    value={musicVolume}
+                    onChange={(e) => setMusicVolume(Number(e.target.value))}
+                    style={{ accentColor: 'var(--accent)', width: '100%', cursor: 'pointer' }}
+                  />
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>Mute Audio</span>
+                    <button
+                      type="button"
+                      className={`garage-btn ${audioMuted ? 'garage-btn-primary' : 'garage-btn-secondary'}`}
+                      style={{ padding: '6px 14px', fontSize: '12px' }}
+                      onClick={() => setAudioMuted((prev) => !prev)}
+                    >
+                      {audioMuted ? 'Muted' : 'Active'}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="garage-btn garage-btn-secondary"
+                    onClick={() => setPauseSettingsOpen(false)}
+                  >
+                    Back
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
-        {/* MOBILE ON-SCREEN CONTROLS (Steering, Horn, Wheelie, Brake, Gas) */}
-        {(gameState === 'PLAYING' || gameState === 'COUNTDOWN') && showTouchControls && (
+        {/* MOBILE ON-SCREEN CONTROLS (Only on pointer: coarse touch devices; locked during COUNTDOWN) */}
+        {gameState === 'PLAYING' && isTouchDevice && (
           <div
             style={{
               position: 'absolute',
-              bottom: '24px',
+              bottom: '16px',
               left: 0,
               right: 0,
               display: 'flex',
               justifyContent: 'space-between',
-              padding: '0 24px',
+              alignItems: 'flex-end',
+              padding: '0 16px',
               pointerEvents: 'none',
               zIndex: 15,
+              fontFamily: 'var(--font-ui)',
             }}
           >
-            {/* Steering Controls & Musical Horn (Left) */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', pointerEvents: 'auto' }}>
-              {/* Horn Button */}
+            {/* Left Thumb Cluster: Steer Left/Right + Horn */}
+            <div style={{ display: 'flex', gap: '10px', alignItems: 'center', pointerEvents: 'auto' }}>
+              <button
+                onPointerDown={() => {
+                  hapticTap();
+                  inputState.left = true;
+                }}
+                onPointerUp={() => (inputState.left = false)}
+                onPointerLeave={() => (inputState.left = false)}
+                className={showGhost ? 'ghost-pulse control-btn' : 'control-btn'}
+                style={{
+                  width: '60px',
+                  height: '60px',
+                  borderRadius: '50%',
+                  background: 'rgba(16, 19, 24, 0.78)',
+                  backdropFilter: 'blur(8px)',
+                  border: '1.5px solid rgba(255, 255, 255, 0.35)',
+                  color: '#ffffff',
+                  fontSize: '20px',
+                  boxShadow: '0 4px 14px rgba(0,0,0,0.45)',
+                  cursor: 'pointer',
+                }}
+              >
+                ◀
+              </button>
+              <button
+                onPointerDown={() => {
+                  hapticTap();
+                  inputState.right = true;
+                }}
+                onPointerUp={() => (inputState.right = false)}
+                onPointerLeave={() => (inputState.right = false)}
+                className={showGhost ? 'ghost-pulse control-btn' : 'control-btn'}
+                style={{
+                  width: '60px',
+                  height: '60px',
+                  borderRadius: '50%',
+                  background: 'rgba(16, 19, 24, 0.78)',
+                  backdropFilter: 'blur(8px)',
+                  border: '1.5px solid rgba(255, 255, 255, 0.35)',
+                  color: '#ffffff',
+                  fontSize: '20px',
+                  boxShadow: '0 4px 14px rgba(0,0,0,0.45)',
+                  cursor: 'pointer',
+                }}
+              >
+                ▶
+              </button>
               <button
                 onPointerDown={() => {
                   hapticTap();
@@ -473,78 +727,27 @@ export default function App() {
                 onPointerLeave={() => (inputState.horn = false)}
                 className="control-btn"
                 style={{
-                  width: '56px',
-                  height: '56px',
+                  width: '54px',
+                  height: '54px',
                   borderRadius: '50%',
-                  background: 'rgba(247, 181, 0, 0.85)',
+                  background: 'rgba(16, 19, 24, 0.78)',
                   backdropFilter: 'blur(8px)',
-                  border: '2px solid rgba(255, 255, 255, 0.4)',
-                  color: '#1a1c23',
-                  fontSize: '22px',
-                  boxShadow: '0 4px 15px rgba(247,181,0,0.5)',
+                  border: '1.5px solid rgba(255, 255, 255, 0.28)',
+                  color: '#ffffff',
+                  fontSize: '10px',
+                  fontWeight: 700,
+                  letterSpacing: '0.5px',
+                  boxShadow: '0 4px 14px rgba(0,0,0,0.45)',
                   cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
                 }}
-                title="Nepali Highway Horn"
+                title="Horn"
               >
-                📢
+                HORN
               </button>
-
-              <div style={{ display: 'flex', gap: '12px' }}>
-                <button
-                  onPointerDown={() => {
-                    hapticTap();
-                    inputState.left = true;
-                  }}
-                  onPointerUp={() => (inputState.left = false)}
-                  onPointerLeave={() => (inputState.left = false)}
-                  className={showGhost ? 'ghost-pulse control-btn' : 'control-btn'}
-                  style={{
-                    width: '64px',
-                    height: '64px',
-                    borderRadius: '50%',
-                    background: 'rgba(255, 255, 255, 0.22)',
-                    backdropFilter: 'blur(8px)',
-                    border: '1.5px solid rgba(255, 255, 255, 0.4)',
-                    color: '#ffffff',
-                    fontSize: '22px',
-                    boxShadow: '0 4px 15px rgba(0,0,0,0.4)',
-                    cursor: 'pointer',
-                  }}
-                >
-                  ◀
-                </button>
-                <button
-                  onPointerDown={() => {
-                    hapticTap();
-                    inputState.right = true;
-                  }}
-                  onPointerUp={() => (inputState.right = false)}
-                  onPointerLeave={() => (inputState.right = false)}
-                  className={showGhost ? 'ghost-pulse control-btn' : 'control-btn'}
-                  style={{
-                    width: '64px',
-                    height: '64px',
-                    borderRadius: '50%',
-                    background: 'rgba(255, 255, 255, 0.22)',
-                    backdropFilter: 'blur(8px)',
-                    border: '1.5px solid rgba(255, 255, 255, 0.4)',
-                    color: '#ffffff',
-                    fontSize: '22px',
-                    boxShadow: '0 4px 15px rgba(0,0,0,0.4)',
-                    cursor: 'pointer',
-                  }}
-                >
-                  ▶
-                </button>
-              </div>
             </div>
 
-            {/* Pedals: Brake, Gas & Wheelie (Right) */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', alignItems: 'flex-end', pointerEvents: 'auto' }}>
-              {/* Wheelie Button */}
+            {/* Right Thumb Cluster: Wheelie, Brake & Gas */}
+            <div style={{ display: 'flex', gap: '10px', alignItems: 'center', pointerEvents: 'auto' }}>
               <button
                 onPointerDown={() => {
                   hapticTap();
@@ -554,264 +757,200 @@ export default function App() {
                 onPointerLeave={() => (inputState.wheelie = false)}
                 className="control-btn"
                 style={{
+                  width: '54px',
+                  height: '54px',
+                  borderRadius: '50%',
+                  background: 'rgba(0, 102, 204, 0.78)',
+                  backdropFilter: 'blur(8px)',
+                  border: '1.5px solid rgba(255, 255, 255, 0.35)',
+                  color: '#ffffff',
+                  fontWeight: 700,
+                  fontSize: '10px',
+                  letterSpacing: '0.5px',
+                  boxShadow: '0 4px 14px rgba(0, 102, 204, 0.45)',
+                  cursor: 'pointer',
+                }}
+                title="Wheelie"
+              >
+                WHEEL
+              </button>
+
+              <button
+                onPointerDown={() => {
+                  hapticTap();
+                  inputState.brake = true;
+                }}
+                onPointerUp={() => (inputState.brake = false)}
+                onPointerLeave={() => (inputState.brake = false)}
+                className="control-btn"
+                style={{
                   width: '60px',
                   height: '60px',
                   borderRadius: '50%',
-                  background: 'linear-gradient(135deg, #ff007f 0%, #7928ca 100%)',
+                  background: 'rgba(220, 53, 69, 0.85)',
                   backdropFilter: 'blur(8px)',
-                  border: '2px solid rgba(255, 255, 255, 0.4)',
-                  color: 'white',
-                  fontWeight: '900',
-                  fontSize: '11px',
-                  letterSpacing: '1px',
-                  boxShadow: '0 4px 20px rgba(255, 0, 127, 0.6)',
+                  border: '1.5px solid rgba(255, 255, 255, 0.35)',
+                  color: '#ffffff',
+                  fontWeight: 700,
+                  fontSize: '12px',
+                  letterSpacing: '0.8px',
+                  boxShadow: '0 4px 16px rgba(220, 53, 69, 0.45)',
                   cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flexDirection: 'column',
                 }}
-                title="Pop a Wheelie!"
               >
-                <span style={{ fontSize: '16px' }}>🚀</span>
-                <span>WHEEL</span>
+                BRK
               </button>
 
-              <div style={{ display: 'flex', gap: '12px', alignItems: 'flex-end' }}>
-                <button
-                  onPointerDown={() => {
-                    hapticTap();
-                    inputState.brake = true;
-                  }}
-                  onPointerUp={() => (inputState.brake = false)}
-                  onPointerLeave={() => (inputState.brake = false)}
-                  className="control-btn"
-                  style={{
-                    width: '64px',
-                    height: '64px',
-                    borderRadius: '50%',
-                    background: 'rgba(255, 59, 48, 0.82)',
-                    backdropFilter: 'blur(8px)',
-                    border: '2px solid rgba(255, 255, 255, 0.35)',
-                    color: 'white',
-                    fontWeight: '900',
-                    fontSize: '13px',
-                    letterSpacing: '1px',
-                    boxShadow: '0 4px 18px rgba(255, 59, 48, 0.5)',
-                    cursor: 'pointer',
-                  }}
-                >
-                  BRK
-                </button>
-
-                <button
-                  onPointerDown={() => {
-                    hapticTap();
-                    inputState.gas = true;
-                  }}
-                  onPointerUp={() => (inputState.gas = false)}
-                  onPointerLeave={() => (inputState.gas = false)}
-                  className={showGhost ? 'ghost-pulse control-btn' : 'control-btn'}
-                  style={{
-                    width: '78px',
-                    height: '78px',
-                    borderRadius: '50%',
-                    background: 'rgba(52, 199, 89, 0.88)',
-                    backdropFilter: 'blur(8px)',
-                    border: '2px solid rgba(255, 255, 255, 0.45)',
-                    color: 'white',
-                    fontWeight: '900',
-                    fontSize: '15px',
-                    letterSpacing: '1px',
-                    boxShadow: '0 6px 22px rgba(52, 199, 89, 0.55)',
-                    cursor: 'pointer',
-                  }}
-                >
-                  GAS
-                </button>
-              </div>
+              <button
+                onPointerDown={() => {
+                  hapticTap();
+                  inputState.gas = true;
+                }}
+                onPointerUp={() => (inputState.gas = false)}
+                onPointerLeave={() => (inputState.gas = false)}
+                className={showGhost ? 'ghost-pulse control-btn' : 'control-btn'}
+                style={{
+                  width: '68px',
+                  height: '68px',
+                  borderRadius: '50%',
+                  background: 'rgba(0, 102, 204, 0.92)',
+                  backdropFilter: 'blur(8px)',
+                  border: '2px solid rgba(255, 255, 255, 0.5)',
+                  color: '#ffffff',
+                  fontWeight: 800,
+                  fontSize: '14px',
+                  letterSpacing: '1px',
+                  boxShadow: '0 6px 20px rgba(0, 102, 204, 0.55)',
+                  cursor: 'pointer',
+                }}
+              >
+                GAS
+              </button>
             </div>
           </div>
         )}
 
-        {/* FINISH SCREEN LAYER (With Full Roblox Stunt Recap) */}
+        {/* FINISH SCREEN LAYER */}
         {gameState === 'FINISHED' && (
           <div
             style={{
               position: 'absolute',
               inset: 0,
-              backgroundColor: 'rgba(5,8,14,0.95)',
-              color: 'white',
+              background: 'rgba(8, 10, 13, 0.92)',
+              backdropFilter: 'blur(10px)',
+              color: 'var(--text-primary)',
               display: 'flex',
               flexDirection: 'column',
               justifyContent: 'center',
               alignItems: 'center',
               zIndex: 35,
-              padding: '20px',
+              padding: '24px',
               overflowY: 'auto',
+              fontFamily: 'var(--font-ui)',
             }}
           >
-            <h1
-              style={{
-                fontSize: '44px',
-                margin: '0 0 4px 0',
-                color: '#e31c25',
-                fontStyle: 'italic',
-                fontWeight: '900',
-                textShadow: '0 4px 20px rgba(227,28,37,0.4)',
-              }}
-            >
-              FINISH LINE! 🏁
-            </h1>
-            <p style={{ margin: '0 0 12px 0', fontSize: '15px', color: '#ccc' }}>
-              Kathmandu Ring Road Completed
-            </p>
-
-            {/* Score & Coins Summary */}
-            <div style={{ display: 'flex', gap: '14px', alignItems: 'center', margin: '8px 0' }}>
-              <div style={{ textAlign: 'center', background: 'rgba(255,255,255,0.06)', padding: '8px 18px', borderRadius: '10px' }}>
-                <span style={{ fontSize: '10px', color: '#aaa', display: 'block', textTransform: 'uppercase' }}>FINAL SCORE</span>
-                <span style={{ fontSize: '32px', color: '#f7b500', fontWeight: '900' }}>{score}</span>
-              </div>
-              <div style={{ textAlign: 'center', background: 'rgba(255,255,255,0.06)', padding: '8px 18px', borderRadius: '10px' }}>
-                <span style={{ fontSize: '10px', color: '#aaa', display: 'block', textTransform: 'uppercase' }}>COINS</span>
-                <span style={{ fontSize: '32px', color: '#00e5ff', fontWeight: '900' }}>{coinsCollected} 🪙</span>
-              </div>
-              <div style={{ textAlign: 'center', background: 'rgba(255,255,255,0.06)', padding: '8px 18px', borderRadius: '10px' }}>
-                <span style={{ fontSize: '10px', color: '#aaa', display: 'block', textTransform: 'uppercase' }}>TIME</span>
-                <span style={{ fontSize: '22px', color: '#ffffff', fontFamily: 'monospace', fontWeight: 'bold' }}>
-                  {Math.floor(raceTime / 60)}:{(raceTime % 60).toFixed(1)}s
-                </span>
-              </div>
-            </div>
-
-            {/* ROBLOX STUNT STATS RECAP GRID */}
             <div
               style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(4, 1fr)',
-                gap: '8px',
-                background: 'rgba(15, 20, 28, 0.85)',
-                padding: '12px 16px',
-                borderRadius: '12px',
-                border: '1px solid rgba(255, 255, 255, 0.12)',
-                margin: '10px 0 16px 0',
-                maxWidth: '480px',
-                width: '90%',
+                width: '480px',
+                maxWidth: '94vw',
+                background: 'var(--surface)',
+                border: '1px solid var(--border)',
+                borderRadius: 'var(--radius)',
+                padding: 'var(--space-3)',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 'var(--space-2)',
               }}
             >
-              <div style={{ textAlign: 'center' }}>
-                <span style={{ fontSize: '18px', display: 'block' }}>🚀</span>
-                <span style={{ fontSize: '9px', color: '#aaa', display: 'block' }}>TOP SPEED</span>
-                <span style={{ fontSize: '16px', fontWeight: 'bold', color: '#ff5500' }}>
-                  {finalStuntStats.topSpeedKmh} KM/H
-                </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <h1
+                  style={{
+                    fontFamily: 'var(--font-display)',
+                    fontSize: '34px',
+                    margin: 0,
+                    color: 'var(--text-primary)',
+                    textTransform: 'uppercase',
+                    letterSpacing: '1px',
+                  }}
+                >
+                  Lap Complete
+                </h1>
+                {bestLapInfo.isNewBest && (
+                  <span
+                    style={{
+                      background: 'var(--accent)',
+                      color: '#ffffff',
+                      fontSize: '11px',
+                      fontWeight: 700,
+                      padding: '4px 10px',
+                      borderRadius: 'var(--radius)',
+                      letterSpacing: '0.8px',
+                    }}
+                  >
+                    NEW BEST
+                  </span>
+                )}
               </div>
-              <div style={{ textAlign: 'center' }}>
-                <span style={{ fontSize: '18px', display: 'block' }}>🦅</span>
-                <span style={{ fontSize: '9px', color: '#aaa', display: 'block' }}>AIRTIME</span>
-                <span style={{ fontSize: '16px', fontWeight: 'bold', color: '#00e5ff' }}>
-                  {finalStuntStats.airtimeTotal.toFixed(1)}s
-                </span>
+
+              <div style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
+                {selectedBike.name} &middot; Kathmandu Ring Road
               </div>
-              <div style={{ textAlign: 'center' }}>
-                <span style={{ fontSize: '18px', display: 'block' }}>🔥</span>
-                <span style={{ fontSize: '9px', color: '#aaa', display: 'block' }}>WHEELIE</span>
-                <span style={{ fontSize: '16px', fontWeight: 'bold', color: '#ff007f' }}>
-                  {finalStuntStats.longestWheelie.toFixed(1)}s
-                </span>
+
+              {/* Lap Time & Best Time */}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', width: '100%' }}>
+                <div style={{ textAlign: 'center', background: 'rgba(255,255,255,0.04)', padding: '12px', borderRadius: 'var(--radius)', border: '1px solid var(--border)' }}>
+                  <span style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'block', textTransform: 'uppercase' }}>Lap Time</span>
+                  <span style={{ fontSize: '26px', color: 'var(--text-primary)', fontFamily: 'monospace', fontWeight: 700 }}>
+                    {Math.floor(bestLapInfo.lapTime / 60)}:{(bestLapInfo.lapTime % 60).toFixed(2).padStart(5, '0')}
+                  </span>
+                </div>
+                <div style={{ textAlign: 'center', background: 'rgba(255,255,255,0.04)', padding: '12px', borderRadius: 'var(--radius)', border: '1px solid var(--border)' }}>
+                  <span style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'block', textTransform: 'uppercase' }}>Best Time</span>
+                  <span style={{ fontSize: '26px', color: 'var(--accent-hover)', fontFamily: 'monospace', fontWeight: 700 }}>
+                    {bestLapInfo.bestTime != null
+                      ? `${Math.floor(bestLapInfo.bestTime / 60)}:${(bestLapInfo.bestTime % 60).toFixed(2).padStart(5, '0')}`
+                      : '--:--.--'}
+                  </span>
+                </div>
               </div>
-              <div style={{ textAlign: 'center' }}>
-                <span style={{ fontSize: '18px', display: 'block' }}>🎯</span>
-                <span style={{ fontSize: '9px', color: '#aaa', display: 'block' }}>RINGS</span>
-                <span style={{ fontSize: '16px', fontWeight: 'bold', color: '#f7b500' }}>
-                  {finalStuntStats.ringsCollected} / 8
-                </span>
+
+              {/* Score, Coins & Top Speed */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px', width: '100%' }}>
+                <div style={{ textAlign: 'center', background: 'rgba(255,255,255,0.03)', padding: '8px', borderRadius: 'var(--radius)' }}>
+                  <span style={{ fontSize: '10px', color: 'var(--text-secondary)', display: 'block' }}>SCORE</span>
+                  <span style={{ fontSize: '18px', fontWeight: 700, color: 'var(--text-primary)' }}>{score}</span>
+                </div>
+                <div style={{ textAlign: 'center', background: 'rgba(255,255,255,0.03)', padding: '8px', borderRadius: 'var(--radius)' }}>
+                  <span style={{ fontSize: '10px', color: 'var(--text-secondary)', display: 'block' }}>COINS</span>
+                  <span style={{ fontSize: '18px', fontWeight: 700, color: 'var(--text-primary)' }}>{coinsCollected}</span>
+                </div>
+                <div style={{ textAlign: 'center', background: 'rgba(255,255,255,0.03)', padding: '8px', borderRadius: 'var(--radius)' }}>
+                  <span style={{ fontSize: '10px', color: 'var(--text-secondary)', display: 'block' }}>TOP SPEED</span>
+                  <span style={{ fontSize: '18px', fontWeight: 700, color: 'var(--text-primary)' }}>{finalStuntStats.topSpeedKmh} km/h</span>
+                </div>
+              </div>
+
+              {/* Primary & Secondary Actions (No window.location.reload) */}
+              <div style={{ display: 'flex', gap: '12px', width: '100%', marginTop: '4px' }}>
+                <button
+                  type="button"
+                  className="garage-btn garage-btn-secondary"
+                  style={{ flex: 1 }}
+                  onClick={() => resetRaceAndGo('MENU')}
+                >
+                  Back to Garage
+                </button>
+                <button
+                  type="button"
+                  className="garage-btn garage-btn-primary"
+                  style={{ flex: 1 }}
+                  onClick={() => resetRaceAndGo('COUNTDOWN')}
+                >
+                  Restart
+                </button>
               </div>
             </div>
-
-            <div
-              style={{
-                backgroundColor: '#1b1e24',
-                border: '2px solid #333',
-                borderRadius: '12px',
-                padding: '12px 24px',
-                textAlign: 'center',
-                marginBottom: '18px',
-                width: '85%',
-                maxWidth: '360px',
-              }}
-            >
-              <p style={{ margin: '0 0 4px 0', fontSize: '11px', color: '#aaa', textTransform: 'uppercase', letterSpacing: '1px' }}>
-                Reward Unlocked
-              </p>
-              <h3 style={{ margin: 0, color: '#fff', fontSize: '18px', fontWeight: 'bold' }}>
-                {getRewardTier(score)}
-              </h3>
-            </div>
-
-            {!voucherCode ? (
-              <button
-                onClick={async () => {
-                  try {
-                    const res = await fetch(`${API_BASE_URL}/api/races`, {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ score, speedKmh, coinsCollected }),
-                    });
-                    const data = await res.json();
-                    setVoucherCode(data.voucherCode);
-                  } catch (err) {
-                    console.error('Failed to claim voucher', err);
-                  }
-                }}
-                style={{
-                  padding: '14px 40px',
-                  fontSize: '18px',
-                  cursor: 'pointer',
-                  borderRadius: '10px',
-                  background: 'linear-gradient(135deg, #e31c25 0%, #b8141c 100%)',
-                  color: 'white',
-                  border: 'none',
-                  fontWeight: 'bold',
-                  marginBottom: '12px',
-                  boxShadow: '0 4px 18px rgba(227,28,37,0.5)',
-                }}
-              >
-                Claim Voucher
-              </button>
-            ) : (
-              <div
-                style={{
-                  backgroundColor: '#fff',
-                  color: '#000',
-                  padding: '12px 25px',
-                  borderRadius: '10px',
-                  marginBottom: '12px',
-                  textAlign: 'center',
-                  boxShadow: '0 4px 15px rgba(0,0,0,0.3)',
-                }}
-              >
-                <p style={{ margin: '0 0 4px 0', fontSize: '11px', fontWeight: 'bold', color: '#666' }}>Your Voucher Code:</p>
-                <h2 style={{ margin: 0, color: '#e31c25', letterSpacing: '2px', fontSize: '26px' }}>{voucherCode}</h2>
-                <p style={{ margin: '4px 0 0 0', fontSize: '11px', color: '#888' }}>Take a screenshot to redeem at Bajaj Nepal!</p>
-              </div>
-            )}
-
-            <button
-              onClick={() => window.location.reload()}
-              style={{
-                background: 'none',
-                border: 'none',
-                color: '#aaa',
-                textDecoration: 'underline',
-                fontSize: '14px',
-                cursor: 'pointer',
-                marginTop: '4px',
-              }}
-            >
-              Race Again
-            </button>
           </div>
         )}
       </div>
